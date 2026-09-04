@@ -175,21 +175,26 @@ S1～S12。理想狀況後端一到三秒寫回 DB，但畫面平均再等 15 �
    - 新欄位如定案；`DbProfileStore.GetStalenessAsync` 填入；`GetStaleProfilesAsync` 回傳的任務依「名稱過期或圖檔過期」標上正確 `Phase`。
    - 驗收：`DbProfileStoreTests` 新增名稱過期／圖檔過期／兩者皆過期／皆新鮮四種投影，與補刷任務的 `Phase` 標記；`StagingProfileStoreTests`／`ApiProfileStoreTests` 新增「舊形狀 JSON 缺新欄位仍可反序列化且行為同舊版」；測試總數比 E2 多 ≥ 6。
 
-4. **E4（agy）`ProfileRefreshService` 兩階段、並行、退避、自動重試**
-   - 如定案全部條款；`ProfileCacheOptions` 加 `MaxConcurrency`；不得為新相依加可選參數；同一判定不得在群組與成員兩條路徑各寫一份。
-   - 驗收：`ProfileRefreshServiceTests` 新增：名稱階段不呼叫下載、成功後圖檔階段入列並帶 hint、只有圖檔過期時跳過摘要 API、圖檔階段成功寫入、圖檔暫時失敗記退避且自動重試一次、退避序列 10s→30s→2m→10m、404 直接 10m、成功歸零、同鍵在途去重、並行度 3 時三筆同時處理；測試總數比 E3 多 ≥ 10。
+4. **E4（agy）`ProfileRefreshService` 兩階段**
+   - 名稱階段與圖檔階段如定案；抑制鍵分成名稱與圖檔兩組（名稱成功的 5 分鐘抑制不可擋掉圖檔階段）；群組即使無 `PictureUrl` 也入列圖檔階段（成員數在那裡抓）；圖檔階段的下載網址優先用 `PictureUrlHint`、退回 staleness 的 `PictureUrl`。維持單一消費迴圈與現行固定冷卻。
+   - 驗收：`ProfileRefreshServiceTests` 新增 ≥ 8：名稱階段不抓圖與成員數、成功後入列帶 hint 的圖檔任務、只有圖檔過期時不打摘要 API、皆不過期時零呼叫、名稱失敗不入列圖檔階段、圖檔階段組出的 upsert 名稱為 null、成員無網址時不下載、名稱抑制不擋圖檔階段。既有斷言不得放寬。
 
-5. **E5（agy）群組單筆端點與 `profileResolved`**
+5. **E5（agy）並行、漸進退避、自動重試**
+   - `ProfileCache:MaxConcurrency`（暫定 3，合法 1～10，超界夾邊界並記 Warning）；多 worker 讀同一 channel；在途去重以鍵為單位（群組與成員、名稱與圖檔各自獨立）。
+   - 漸進退避 10 秒 → 30 秒 → 2 分 → `FailureRetryAfter`，成功歸零；404 直接 `FailureRetryAfter` 不計入連續失敗；內部通道失敗維持 30 秒。前三檔到期自動重新入列，每鍵最多一個待重試，延遲走 `TimeProvider`，服務停止時取消不入列。
+   - 驗收：`ProfileRefreshServiceTests` 新增 ≥ 8：退避序列四檔、成功歸零、404 直接最長檔、自動重試在前三檔發生且第四檔不發生、同鍵在途去重、不同鍵可並行、並行度超界夾邊界。
+
+6. **E6（agy）群組單筆端點與 `profileResolved`**
    - `GroupDto` 加 `profileResolved`，清單與新端點都填；判定需要 `Groups.PictureUrl`、`PictureFetchedUrl` 與圖檔存在性，清單投影補這三個純量（不得 Include 圖檔子實體，見 CLAUDE.md 資料層規則）。`GET /api/groups/{groupId}` 回同一 DTO（未讀 0、預覽 null），不存在 404；沒有訊息的群組也回 200（它只是還沒出現在側欄）。
    - 驗收：`GroupsControllerTests` 新增旗標四態與單筆端點案例；測試總數比 E4 多 ≥ 4。
 
-6. **E6（Claude）前端輪詢節奏**
+7. **E7（Claude）前端輪詢節奏**
    - 如定案；單群組端點的回應同時就地更新側欄該群組列的名稱與頭貼（不等 10 秒重建）；appsettings 與文件同步在此段做。
    - 驗收：瀏覽器面板實測新群組第一則訊息後名稱在 3 秒內出現、頭貼隨後補上；分頁失焦不輪詢。
 
 ### 測試／驗收（作業層級）
 
-- `dotnet test` 全綠，總數 ≥ 作業 D 收尾 + 23。
+- `dotnet test` 全綠，總數 ≥ 作業 D 收尾（1391）+ 31。
 - 實機觀察（收尾時）：bot 新進群組第一則訊息後，群組名稱、成員名稱 ≤ 5 秒，頭貼 ≤ 10 秒。
 
 ---
@@ -362,17 +367,18 @@ V1～V3。風險最高處是串流游標與 prepend 接縫，且無測試護欄�
 
 | 作業-階段 | 執行者 | 結果 | 驗收 | 落差與處置 |
 |---|---|---|---|---|
-| D1 | Claude | | | |
-| D2 | agy | | | |
-| D3 | agy | | | |
-| D4 | agy | | | |
-| D5 | agy | | | |
+| D1 | Claude | 完成 | PowerShell 語法解析 723 token 通過、BOM 與 NUL 檢查過、寫作紀律掃描零命中 | 無 |
+| D2 | agy | 完成 | 1366 → 1368 綠；突變 DbHeartbeatStore 寫入行 → 測試紅，斷言有效 | 無 |
+| D3 | agy | 完成 | 1368 → 1373 綠；突變拉取路徑透傳 → 測試紅 | HeartbeatRequest.cs 尾端多一空行，Claude 自行修掉 |
+| D4 | agy | 完成 | 1373 → 1388 綠；突變快取時間與心跳接線 → 各自測試紅 | 節流抽出時刪掉了「為什麼需要節流」的既有註解，Claude 補回並補上 EdgeProxy 情境 |
+| D5 | agy | 完成 | 1388 → 1391 綠；突變 DTO 投影 → 兩條測試紅；五檔案皆 VALID-UTF8 無 BOM 變動 | 無 |
 | E1 | agy | | | |
 | E2 | agy | | | |
 | E3 | agy | | | |
 | E4 | agy | | | |
 | E5 | agy | | | |
-| E6 | Claude | | | |
+| E6 | agy | | | |
+| E7 | Claude | | | |
 | A1 | agy | | | |
 | A2 | agy | | | |
 | A3 | Claude | | | |
