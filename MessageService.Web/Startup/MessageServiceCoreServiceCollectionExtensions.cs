@@ -340,19 +340,27 @@ public static class MessageServiceCoreServiceCollectionExtensions
                 ConfigureLineClient(sp, client, "line/data/");
                 client.Timeout = TimeSpan.FromMinutes(10);
             }).AddHttpMessageHandler<LineAuthorizationHandler>();
+            // 貼圖 PNG 尺寸與頭貼同級；不設就是預設 100 秒，而名稱／頭貼的刷新是串行的，一筆卡住會拖住整條佇列
             builder.Services.AddHttpClient(LineContentClient.StickerHttpClientName, (sp, client) =>
             {
                 ConfigureLineClient(sp, client, "line/sticker/");
+                client.Timeout = TimeSpan.FromSeconds(15);
             });
+            // 只取一小段 JSON（群組摘要／成員 profile／成員數），正常是幾百毫秒；不設就是預設 100 秒，而名稱／頭貼的刷新是串行的，一筆卡住會拖住整條佇列
             builder.Services.AddHttpClient(LineProfileClient.HttpClientName, (sp, client) =>
             {
                 ConfigureLineClient(sp, client, "line/api/");
+                client.Timeout = TimeSpan.FromSeconds(10);
             }).AddHttpMessageHandler<LineAuthorizationHandler>();
             // 緩衝上限必須大於 MaxImageSize（預留 1024 位元組餘量），
             // 避免稍微超過 2MB 的圖片在 ReadAsByteArrayAsync 階段直接噴緩衝溢位例外被當成 Transient，
             // 讓 DownloadPictureAsync 能讀入並依實際長度正確判定為永久失敗（Permanent）。
-            builder.Services.AddHttpClient(LineProfileClient.ImageHttpClientName,
-                client => client.MaxResponseContentBufferSize = LineProfileClient.MaxImageSize + 1024);
+            // 頭貼圖檔上限 2MB；不設就是預設 100 秒，而名稱／頭貼的刷新是串行的，一筆卡住會拖住整條佇列
+            builder.Services.AddHttpClient(LineProfileClient.ImageHttpClientName, client =>
+            {
+                client.MaxResponseContentBufferSize = LineProfileClient.MaxImageSize + 1024;
+                client.Timeout = TimeSpan.FromSeconds(15);
+            });
 
             builder.Services.AddHostedService<ContentDownloadService>();
             builder.Services.AddHostedService<ProfileRefreshService>();

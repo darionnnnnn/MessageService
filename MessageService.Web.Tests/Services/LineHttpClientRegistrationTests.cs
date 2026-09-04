@@ -228,6 +228,24 @@ public class LineHttpClientRegistrationTests : IDisposable
         Assert.Null(image.BaseAddress);
     }
 
+    [Fact]
+    public void LineHttpClients_HaveExpectedTimeouts()
+    {
+        using var factory = CreateFactory(_ => { });
+
+        var factoryService = factory.Services.GetRequiredService<IHttpClientFactory>();
+
+        var profileClient = factoryService.CreateClient(LineProfileClient.HttpClientName);
+        var imageClient = factoryService.CreateClient(LineProfileClient.ImageHttpClientName);
+        var stickerClient = factoryService.CreateClient(LineContentClient.StickerHttpClientName);
+        var contentClient = factoryService.CreateClient(LineContentClient.HttpClientName);
+
+        Assert.Equal(TimeSpan.FromSeconds(10), profileClient.Timeout);
+        Assert.Equal(TimeSpan.FromSeconds(15), imageClient.Timeout);
+        Assert.Equal(TimeSpan.FromSeconds(15), stickerClient.Timeout);
+        Assert.Equal(TimeSpan.FromMinutes(10), contentClient.Timeout);
+    }
+
     public void Dispose()
     {
         GC.SuppressFinalize(this);
