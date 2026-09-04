@@ -191,7 +191,7 @@ public class ProfileRefreshService(
         GroupSummary? summary;
         try
         {
-            summary = await profileClient.GetGroupSummaryAsync(groupId, knownPictureUrl, hasPicture, cancellationToken);
+            summary = await profileClient.GetGroupSummaryAsync(groupId, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -211,6 +211,18 @@ public class ProfileRefreshService(
             RecordFailure(groupId);
             return;
         }
+
+        var pictureFetch = await profileClient.DownloadPictureAsync(summary.PictureUrl, knownPictureUrl, hasPicture, cancellationToken);
+        var memberCount = await profileClient.GetGroupMemberCountAsync(groupId, cancellationToken);
+
+        summary = summary with
+        {
+            PictureBytes = pictureFetch.Bytes,
+            PictureContentType = pictureFetch.ContentType,
+            PictureDownloadFailed = pictureFetch.TransientFailure,
+            PicturePermanentlyUnavailable = pictureFetch.PermanentlyUnavailable,
+            MemberCount = memberCount
+        };
 
         try
         {
@@ -245,7 +257,7 @@ public class ProfileRefreshService(
         MemberProfile? profile;
         try
         {
-            profile = await profileClient.GetGroupMemberProfileAsync(groupId, userId, knownPictureUrl, hasPicture, cancellationToken);
+            profile = await profileClient.GetGroupMemberProfileAsync(groupId, userId, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -265,6 +277,15 @@ public class ProfileRefreshService(
             RecordFailure(MemberKey(groupId, userId));
             return;
         }
+
+        var pictureFetch = await profileClient.DownloadPictureAsync(profile.PictureUrl, knownPictureUrl, hasPicture, cancellationToken);
+        profile = profile with
+        {
+            PictureBytes = pictureFetch.Bytes,
+            PictureContentType = pictureFetch.ContentType,
+            PictureDownloadFailed = pictureFetch.TransientFailure,
+            PicturePermanentlyUnavailable = pictureFetch.PermanentlyUnavailable
+        };
 
         try
         {

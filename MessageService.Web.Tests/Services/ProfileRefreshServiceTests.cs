@@ -361,7 +361,8 @@ public class ProfileRefreshServiceTests : IDisposable
     [Fact]
     public async Task ProcessAsync_GroupPictureDownloadFails_UpsertsNameAndEntersFailureCooldown()
     {
-        _profileClient.OnGetGroupSummary = groupId => new GroupSummary(groupId, "GroupName", "https://example.com/pic.jpg", PictureDownloadFailed: true);
+        _profileClient.OnGetGroupSummary = groupId => new GroupSummary(groupId, "GroupName", "https://example.com/pic.jpg");
+        _profileClient.OnDownloadPicture = (_, _, _) => ProfilePictureFetch.Transient;
         var service = CreateService(new ProfileCacheOptions
         {
             RefreshAfter = TimeSpan.FromDays(7),
@@ -397,7 +398,8 @@ public class ProfileRefreshServiceTests : IDisposable
             await dbContext.SaveChangesAsync();
         }
 
-        _profileClient.OnGetGroupMemberProfile = (_, userId) => new MemberProfile(userId, "UserName", "https://example.com/pic.jpg", PictureDownloadFailed: true);
+        _profileClient.OnGetGroupMemberProfile = (_, userId) => new MemberProfile(userId, "UserName", "https://example.com/pic.jpg");
+        _profileClient.OnDownloadPicture = (_, _, _) => ProfilePictureFetch.Transient;
         var service = CreateService(new ProfileCacheOptions
         {
             RefreshAfter = TimeSpan.FromDays(7),
