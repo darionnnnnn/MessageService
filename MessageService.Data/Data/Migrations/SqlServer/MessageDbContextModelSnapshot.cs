@@ -286,6 +286,12 @@ namespace MessageService.Data.Migrations.SqlServer
                     b.Property<long?>("OutboxPending")
                         .HasColumnType("bigint");
 
+                    b.Property<DateTimeOffset?>("ProxyProcessStartedAt")
+                        .HasColumnType("datetimeoffset");
+
+                    b.Property<bool?>("ProxyReachable")
+                        .HasColumnType("bit");
+
                     b.HasKey("Role", "MachineName");
 
                     b.ToTable("HostHeartbeats");

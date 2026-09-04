@@ -40,6 +40,8 @@ public class DbHeartbeatStore(MessageDbContext dbContext) : IHeartbeatStore
         entity.LastSeenAt = DateTimeOffset.UtcNow;
         entity.OutboxPending = report.OutboxPending;
         entity.OutboxOldestAgeSeconds = report.OutboxOldestAgeSeconds;
+        entity.ProxyReachable = report.ProxyReachable;
+        entity.ProxyProcessStartedAt = report.ProxyProcessStartedAt;
         entity.EncryptionKeyFingerprint = encryptionKeyFingerprint;
         entity.Channel = channel;
 

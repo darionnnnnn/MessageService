@@ -275,6 +275,12 @@ namespace MessageService.Data.Migrations.Sqlite
                     b.Property<long?>("OutboxPending")
                         .HasColumnType("INTEGER");
 
+                    b.Property<DateTimeOffset?>("ProxyProcessStartedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool?>("ProxyReachable")
+                        .HasColumnType("INTEGER");
+
                     b.HasKey("Role", "MachineName");
 
                     b.ToTable("HostHeartbeats");
