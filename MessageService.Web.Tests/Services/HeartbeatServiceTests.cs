@@ -66,11 +66,24 @@ public class HeartbeatServiceTests : IDisposable
         }
     }
 
+    private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
+    }
+
+    private static EdgeProxyStatusProbe CreateDefaultProbe(TimeProvider timeProvider)
+    {
+        var monitor = new FakeOptionsMonitor<LineOptions>(new LineOptions());
+        var factory = new StubHttpClientFactory(new FakeHttpMessageHandler(_ => new HttpResponseMessage(System.Net.HttpStatusCode.OK)));
+        return new EdgeProxyStatusProbe(factory, monitor, timeProvider, NullLogger<EdgeProxyStatusProbe>.Instance);
+    }
+
     private HeartbeatService CreateService(
         bool receivesWebhook,
         TimeProvider? timeProvider = null,
         Microsoft.Extensions.Options.IOptions<IngestOptions>? ingestOptions = null,
-        Microsoft.Extensions.Logging.ILogger<HeartbeatService>? logger = null) =>
+        Microsoft.Extensions.Logging.ILogger<HeartbeatService>? logger = null,
+        EdgeProxyStatusProbe? edgeProxyProbe = null) =>
         new(
             _provider.GetRequiredService<IServiceScopeFactory>(),
             new DeploymentCapabilities(
@@ -79,7 +92,8 @@ public class HeartbeatServiceTests : IDisposable
             timeProvider != null ? timeProvider : TimeProvider.System,
             OptionsFactory.Create(new HeartbeatOptions()),
             ingestOptions != null ? ingestOptions : OptionsFactory.Create(new IngestOptions()),
-            logger != null ? logger : NullLogger<HeartbeatService>.Instance);
+            logger != null ? logger : NullLogger<HeartbeatService>.Instance,
+            edgeProxyProbe ?? CreateDefaultProbe(timeProvider ?? TimeProvider.System));
 
     private async Task SeedOutboxEntryAsync(DateTimeOffset createdAt, DateTimeOffset? deadLetteredAt = null)
     {
@@ -245,5 +259,34 @@ public class HeartbeatServiceTests : IDisposable
         Assert.Equal(1, logger.Warnings);
         var msg = Assert.Single(logger.WarningMessages);
         Assert.Contains("本機資料庫", msg);
+    }
+
+    [Fact]
+    public async Task ReportOnceAsync_WithEdgeProxyProbeSuccess_PopulatesProxyFieldsInReport()
+    {
+        var startTime = new DateTimeOffset(2026, 9, 4, 8, 0, 0, TimeSpan.Zero);
+        var responseJson = $$"""{"machineName":"proxy-box","processStartTimeUtc":"{{startTime:O}}","entries":[]}""";
+        var handler = new FakeHttpMessageHandler(_ => new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent(responseJson, System.Text.Encoding.UTF8, "application/json")
+        });
+        var options = new LineOptions
+        {
+            OutboundVia = LineOutboundVia.EdgeProxy,
+            OutboundProxyBaseUrl = "http://192.0.2.10/MSLine"
+        };
+        var monitor = new FakeOptionsMonitor<LineOptions>(options);
+        var probe = new EdgeProxyStatusProbe(
+            new StubHttpClientFactory(handler),
+            monitor,
+            TimeProvider.System,
+            NullLogger<EdgeProxyStatusProbe>.Instance);
+
+        var service = CreateService(receivesWebhook: false, edgeProxyProbe: probe);
+        await service.ReportOnceAsync(CancellationToken.None);
+
+        var report = Assert.Single(_reporter.Reported);
+        Assert.True(report.ProxyReachable);
+        Assert.Equal(startTime, report.ProxyProcessStartedAt);
     }
 }

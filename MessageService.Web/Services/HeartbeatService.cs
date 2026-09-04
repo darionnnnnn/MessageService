@@ -15,19 +15,15 @@ public class HeartbeatService(
     TimeProvider timeProvider,
     IOptions<HeartbeatOptions> options,
     IOptions<IngestOptions> ingestOptions,
-    ILogger<HeartbeatService> logger) : BackgroundService
+    ILogger<HeartbeatService> logger,
+    EdgeProxyStatusProbe edgeProxyProbe) : BackgroundService
 {
     private readonly HeartbeatOptions _options = options.Value;
     private readonly string _targetDescription = string.IsNullOrWhiteSpace(ingestOptions.Value.BaseUrl)
         ? "本機資料庫"
         : new Uri(HttpBaseAddress.Create(ingestOptions.Value.BaseUrl), "api/ingest/heartbeat").ToString();
 
-    /// <summary>連續失敗的告警節流時點。單向防火牆拓撲（只開通 core→edge）下，Edge 送不到
-    /// 心跳是**穩態**而不是異常——每個週期噴一次完整堆疊，一天就是上千筆雜訊，真正的問題
-    /// 反而被埋掉。只在轉為失敗時記一次完整堆疊，持續期間每 10 分鐘記一則摘要。</summary>
-    private DateTimeOffset? _lastFailureLogAt;
-
-    private bool _failing;
+    private readonly FailureLogThrottle _throttle = new(timeProvider);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -66,10 +62,8 @@ public class HeartbeatService(
             return false;
         }
 
-        if (_failing)
+        if (_throttle.RecordSuccess())
         {
-            _failing = false;
-            _lastFailureLogAt = null;
             logger.LogInformation("心跳回報已恢復正常。");
         }
         return true;
@@ -77,11 +71,9 @@ public class HeartbeatService(
 
     private void LogFailure(Exception ex)
     {
-        var now = timeProvider.GetUtcNow();
-        if (!_failing)
+        var decision = _throttle.RecordFailure();
+        if (decision == FailureLogDecision.InitialFailure)
         {
-            _failing = true;
-            _lastFailureLogAt = now;
             logger.LogWarning(ex,
                 "Failed to report heartbeat（目標 {Target}）：{FailureReason}；持續失敗期間這則告警每 10 分鐘最多再記一次。",
                 _targetDescription,
@@ -89,9 +81,8 @@ public class HeartbeatService(
             return;
         }
 
-        if (_lastFailureLogAt is { } last && now - last >= TimeSpan.FromMinutes(10))
+        if (decision == FailureLogDecision.PeriodicFailure)
         {
-            _lastFailureLogAt = now;
             logger.LogWarning("Failed to report heartbeat（目標 {Target}，仍然失敗）：{FailureReason}",
                 _targetDescription,
                 OutboundFailureClassifier.Classify(ex));
@@ -103,9 +94,15 @@ public class HeartbeatService(
         using var scope = scopeFactory.CreateScope();
         var reporter = scope.ServiceProvider.GetRequiredService<IHeartbeatReporter>();
 
-        var report = capabilities.ReceivesWebhook
+        var proxyStatus = await edgeProxyProbe.GetStatusAsync(cancellationToken);
+
+        var report = (capabilities.ReceivesWebhook
             ? await OutboxStatsReader.ComputeAsync(scope.ServiceProvider.GetRequiredService<OutboxDbContext>(), cancellationToken)
-            : new HeartbeatReport(null, null);
+            : new HeartbeatReport(null, null)) with
+        {
+            ProxyReachable = proxyStatus.Reachable,
+            ProxyProcessStartedAt = proxyStatus.ProcessStartedAt
+        };
 
         await reporter.ReportAsync(report, cancellationToken);
     }

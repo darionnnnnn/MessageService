@@ -80,6 +80,11 @@ public static class MessageServiceCoreServiceCollectionExtensions
         builder.Services.AddSingleton(ProcessOwnerId.Instance);
         builder.Services.AddTransient<IngestApiKeyHandler>();
         builder.Services.AddTransient<LineAuthorizationHandler>();
+        builder.Services.AddHttpClient("edge-proxy-errors", client =>
+        {
+            client.Timeout = TimeSpan.FromSeconds(5);
+        });
+        builder.Services.AddSingleton<EdgeProxyStatusProbe>();
 
         // 需求2：Database:Provider 顯式設定永遠優先；未設定時依 ConnectionStrings:SqlServer 有沒有值
         // 推導（純推導邏輯見 DatabaseProviderResolver，可單元測試）
@@ -375,11 +380,6 @@ public static class MessageServiceCoreServiceCollectionExtensions
                 // payload 只有訊息中繼資料（無媒體 blob），不需要比照 LineContentClient 的長 timeout
                 client.Timeout = TimeSpan.FromSeconds(30);
             }).AddHttpMessageHandler<IngestApiKeyHandler>();
-
-            builder.Services.AddHttpClient("edge-proxy-errors", client =>
-            {
-                client.Timeout = TimeSpan.FromSeconds(5);
-            });
         }
 
         // outbox 一律是 SQLite（收錄端本機緩衝，跟主資料庫 provider 無關），Migrate() 那段（見

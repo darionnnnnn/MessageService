@@ -21,7 +21,8 @@ public class EdgeController(
     IProfileRefreshQueue profileRefreshQueue,
     IContentDownloadQueue contentDownloadQueue,
     IOptions<DeploymentOptions> deploymentOptions,
-    IOptions<OutboxOptions> outboxOptions) : ControllerBase
+    IOptions<OutboxOptions> outboxOptions,
+    EdgeProxyStatusProbe edgeProxyProbe) : ControllerBase
 {
     [HttpPost("poll")]
     public async Task<ActionResult<EdgePollResponse>> Poll(
@@ -71,6 +72,8 @@ public class EdgeController(
             }
         }
 
+        var proxyStatus = await edgeProxyProbe.GetStatusAsync(cancellationToken);
+
         var response = new EdgePollResponse(
             Role: deploymentOptions.Value.Mode.ToString(),
             MachineName: Environment.MachineName,
@@ -81,8 +84,8 @@ public class EdgeController(
             ReadyContentIds: staging.GetReadyIds(),
             FailedContentIds: staging.DrainFailedIds(),
             ProfileResults: profileStaging.DrainResults(),
-            ProxyReachable: null,
-            ProxyProcessStartedAt: null);
+            ProxyReachable: proxyStatus.Reachable,
+            ProxyProcessStartedAt: proxyStatus.ProcessStartedAt);
 
         return Ok(response);
     }
