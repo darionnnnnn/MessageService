@@ -15,7 +15,12 @@ public class HttpHeartbeatReporter(
     public async Task ReportAsync(HeartbeatReport report, CancellationToken cancellationToken)
     {
         var request = new HeartbeatRequest(
-            deploymentOptions.Value.Mode.ToString(), Environment.MachineName, report.OutboxPending, report.OutboxOldestAgeSeconds);
+            deploymentOptions.Value.Mode.ToString(),
+            Environment.MachineName,
+            report.OutboxPending,
+            report.OutboxOldestAgeSeconds,
+            report.ProxyReachable,
+            report.ProxyProcessStartedAt);
 
         try
         {

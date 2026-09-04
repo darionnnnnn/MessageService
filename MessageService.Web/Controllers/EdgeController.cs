@@ -80,7 +80,9 @@ public class EdgeController(
             AcceptedContentWork: dispatchResult.Accepted,
             ReadyContentIds: staging.GetReadyIds(),
             FailedContentIds: staging.DrainFailedIds(),
-            ProfileResults: profileStaging.DrainResults());
+            ProfileResults: profileStaging.DrainResults(),
+            ProxyReachable: null,
+            ProxyProcessStartedAt: null);
 
         return Ok(response);
     }
@@ -152,7 +154,11 @@ public record EdgePollResponse(
     /// <summary>下載失敗、要 Core 依既有重試狀態機處理的 Id。</summary>
     IReadOnlyList<long> FailedContentIds,
     /// <summary>Edge 打完 LINE API 的名稱／頭貼結果，總量受單輪預算限制，超出的下一輪再回。</summary>
-    IReadOnlyList<EdgeProfileResult> ProfileResults);
+    IReadOnlyList<EdgeProfileResult> ProfileResults,
+    /// <summary>這台 Edge 對它所使用的 EdgeProxy 的探測結果：是否可連線。</summary>
+    bool? ProxyReachable = null,
+    /// <summary>這台 Edge 對它所使用的 EdgeProxy 的探測結果：行程啟動時間。</summary>
+    DateTimeOffset? ProxyProcessStartedAt = null);
 
 public record EdgeOutboxItem(
     string WebhookEventId,

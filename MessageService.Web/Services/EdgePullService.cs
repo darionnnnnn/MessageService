@@ -582,7 +582,7 @@ public class EdgePullService(
         // 與 IngestController 代寫推送心跳的處置一致
         await heartbeatStore.UpsertAsync(
             response.Role, response.MachineName,
-            new HeartbeatReport(response.OutboxPending, response.OutboxOldestAgeSeconds),
+            new HeartbeatReport(response.OutboxPending, response.OutboxOldestAgeSeconds, response.ProxyReachable, response.ProxyProcessStartedAt),
             encryptionKeyFingerprint: null, channel: HeartbeatChannel.Pull, cancellationToken);
     }
 

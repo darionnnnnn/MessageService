@@ -1,3 +1,4 @@
+using System.Text.Json;
 using MessageService.Options;
 using MessageService.Services;
 using MessageService.Tests.TestSupport;
@@ -185,5 +186,62 @@ public class HttpHeartbeatReporterTests
             () => reporter.ReportAsync(new HeartbeatReport(0, null), CancellationToken.None));
 
         Assert.False(state.PushPaused);
+    }
+
+    [Fact]
+    public async Task ReportAsync_WithProxyFields_SendsProxyFieldsInJsonBody()
+    {
+        var handler = new FakeHttpMessageHandler(_ => new HttpResponseMessage(System.Net.HttpStatusCode.NoContent));
+        var time = new FakeTimeProvider();
+        var state = new EdgeChannelState(
+            OptionsFactory.Create(new DeploymentOptions { Mode = DeploymentMode.Edge }),
+            OptionsFactory.Create(new IngestOptions { Channel = IngestChannel.Auto, PullActivationSeconds = 180 }),
+            time);
+        var reporter = new HttpHeartbeatReporter(
+            new StubHttpClientFactory(handler),
+            OptionsFactory.Create(new DeploymentOptions { Mode = DeploymentMode.Edge }),
+            state);
+
+        var startedAt = new DateTimeOffset(2026, 9, 4, 8, 30, 0, TimeSpan.Zero);
+        var report = new HeartbeatReport(
+            OutboxPending: 5,
+            OutboxOldestAgeSeconds: 12.5,
+            ProxyReachable: true,
+            ProxyProcessStartedAt: startedAt);
+
+        await reporter.ReportAsync(report, CancellationToken.None);
+
+        Assert.NotNull(handler.LastRequest);
+        Assert.NotNull(handler.LastRequest.Content);
+        var json = await handler.LastRequest.Content.ReadAsStringAsync();
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+
+        Assert.True(root.GetProperty("proxyReachable").GetBoolean());
+        Assert.Equal(startedAt, root.GetProperty("proxyProcessStartedAt").GetDateTimeOffset());
+    }
+
+    [Fact]
+    public void HeartbeatRequest_DeserializeWithoutProxyFields_SetsProxyFieldsToNull()
+    {
+        const string legacyJson = """
+            {
+                "role": "Edge",
+                "machineName": "EDGE01",
+                "outboxPending": 3,
+                "outboxOldestAgeSeconds": 1.2
+            }
+            """;
+
+        var request = JsonSerializer.Deserialize<HeartbeatRequest>(
+            legacyJson, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
+        Assert.NotNull(request);
+        Assert.Equal("Edge", request.Role);
+        Assert.Equal("EDGE01", request.MachineName);
+        Assert.Equal(3, request.OutboxPending);
+        Assert.Equal(1.2, request.OutboxOldestAgeSeconds);
+        Assert.Null(request.ProxyReachable);
+        Assert.Null(request.ProxyProcessStartedAt);
     }
 }
