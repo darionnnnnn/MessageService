@@ -329,10 +329,22 @@ IIS 應用程式集區預設**閒置 20 分鐘沒有請求就回收**、**固定
 觸發的 `BackgroundService`，行程被回收就整個停掉，且不會有任何錯誤訊息，只是「該做的事
 安靜地沒有發生」。
 
+**`EdgeProxy` 主機一樣要做這一步**，理由不同：它一個背景服務都沒有，是只在收到請求時才
+做事的被動轉發行程，所以閒置回收一定會發生。回收本身不會掉資料，代價是下一則 LINE webhook
+撞上冷啟動——那則請求可能逾時回 502，要靠 LINE 的 redelivery 補送（沒開 redelivery 就是直接
+掉那則訊息）。而且回收沒有任何徵兆：proxy 不回報心跳，漏做這一步在畫面上看不出來。
+
 用 `deploy/Set-AppPool.ps1`（系統管理員身分執行）固化這幾項設定：
 
 ```powershell
 .\Set-AppPool.ps1 -AppPoolName "你的集區名稱" -SiteName "你的網站名稱"
+```
+
+站台底下的 application（`EdgeProxy` 通常是這種）要多帶 `-ApplicationPath`，設定才會落在
+那個 application 上，而不是站台根目錄：
+
+```powershell
+.\Set-AppPool.ps1 -AppPoolName "MSLineProxy" -SiteName "Default Web Site" -ApplicationPath "/MSLine"
 ```
 
 這支指令稿會把集區設成 `startMode=AlwaysRunning`、閒置逾時與固定間隔回收都歸零，並開啟
@@ -403,13 +415,21 @@ LINE 要求 webhook URL 是合法憑證的 HTTPS。Edge 主機在內網、沒有
 1. **在對外伺服器建立 application**：IIS 管理員 →既有站台上按右鍵→「加入應用程式」，
    別名填 `MSLine`（對外 URL 就是 `https://既有網域/MSLine`），實體路徑指向新的發行目錄。
    沿用既有站台的 443 繫結與憑證，不必新增網域或憑證。
-2. **應用程式集區**：.NET CLR 版本選「沒有 Managed 程式碼」（ASP.NET Core 走 in-process
-   裝載，不需要 CLR），其餘比照 `deploy/Set-AppPool.ps1` 的設定。
+2. **應用程式集區**：建一個新集區，然後跑 `deploy/Set-AppPool.ps1` 把設定固化下來——
+   **這一步不能省**，理由見 D4（proxy 是被動行程，閒置回收必定發生，且沒有任何徵兆）：
+
+   ```powershell
+   .\Set-AppPool.ps1 -AppPoolName "MSLineProxy" -SiteName "既有站台名稱" -ApplicationPath "/MSLine"
+   ```
+
+   指令稿會一併把 .NET CLR 版本設成「沒有 Managed 程式碼」（ASP.NET Core 走 in-process 裝載，
+   不需要 CLR），不必再到 IIS 管理員手動選。
    那台若還沒跑過 ASP.NET Core 站台，需要先裝一次 .NET 10 Hosting Bundle。
 3. **發行**：用**同一份** MessageService.Web 發行產物，站台設定檔直接用
    `deploy/appsettings.Production.EdgeProxy.json` 樣板（檔名原樣保留）填——只有兩個設定要填：
    `EdgeProxy:TargetBaseUrl` 指向 Edge（例 `http://192.0.2.10/MSLine`），
-   以及視需要調整的 `EdgeProxy:TimeoutSeconds`。
+   以及視需要調整的 `EdgeProxy:TimeoutSeconds`（這個值在啟動時讀取一次，改了要重啟站台
+   才生效，跟設定頁那些免重啟的機密設定不同）。
 4. **防火牆**：只需開通 proxy→Edge 單向。Edge 端的 `Ingest:AllowedClientIps`
    **不用為此加東西**——那份白名單保護的是 `/api/edge/*`，webhook 端點靠簽章驗證。
 5. **LINE Console**：Webhook URL 改成 `https://既有網域/MSLine/api/line/webhook`，
@@ -427,7 +447,13 @@ curl -i -X POST https://既有網域/MSLine/api/line/webhook -H "Content-Type: a
 回 404 表示 proxy 自己的路由沒對上（查 application 別名與 URL 路徑）。
 
 之後發一則真訊息，Edge 的 log 應出現 `Queued ... to outbox`。
-proxy 本身不回報心跳，設定頁的「主機狀態」看不到它，這是預期行為。
+
+proxy 本身不回報心跳（它不認識 Core、也沒有資料庫），所以「主機狀態」分頁上沒有屬於它的
+那一列。改看 Edge 那一列的 **EdgeProxy 欄位**：`Line:OutboundVia=EdgeProxy` 時 Edge 會在每次
+心跳順帶探測一次 proxy，可達時顯示「可達」，欄位提示帶著 proxy 的行程啟動時間。
+那個啟動時間往前跳，就代表 proxy 被回收或重啟過（集區設定漏做的典型症狀）。
+顯示「不可達」時檢查 Edge→proxy 的防火牆，以及 proxy 的 `EdgeProxy:AllowedClientIps`
+有沒有含 Edge 的 IP。`Line:OutboundVia` 維持 `Direct` 的拓撲不會探測，欄位固定空白。
 
 ### E1d. 讓 Edge 完全不需要對外網路（LINE outbound 也走 proxy）
 
