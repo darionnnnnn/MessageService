@@ -115,7 +115,7 @@ public class GroupsController(
 
         return Ok(new GroupDeletionResultDto(
             result.MessageCount, result.MemberCount, result.AnonymousIdentityCount,
-            result.MaskKeywordScopeCount, result.HighlightScopeCount));
+            result.MaskKeywordScopeCount, result.RuleScopeCount));
     }
 
     /// <summary>解析指定成員的名稱、頭貼與代號，供前端就地補齊未快取成員資訊。</summary>

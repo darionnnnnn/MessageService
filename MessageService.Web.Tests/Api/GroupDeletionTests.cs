@@ -128,8 +128,8 @@ public class GroupDeletionTests : IDisposable
         Assert.Equal(1, await db.AnonymousIdentities.CountAsync(a => a.GroupId == groupId));
         Assert.Equal(1, await db.MaskKeywordGroups.CountAsync(g => g.GroupId == groupId));
         Assert.Equal(1, await db.UserAliases.CountAsync(u => u.UserId == userId));
-        // 只刪訊息的路徑不碰高亮規則，回傳的計數必為 0
-        Assert.Equal(0, dto.HighlightScopeCount);
+        // 只刪訊息的路徑不碰規則範圍，回傳的計數必為 0
+        Assert.Equal(0, dto.RuleScopeCount);
     }
 
     [Fact]
@@ -302,21 +302,38 @@ public class GroupDeletionTests : IDisposable
                     }
                 });
 
-            // 高亮規則：一條逐群組的關鍵字範圍列、一筆綁該群組的人員規則、
+            // 規則設定：一條關鍵字規則（適用目標群組與對照群組）、一筆只綁該群組的人員規則、
             // 一筆「全部群組」的人員規則（後者不可以被刪掉）
-            var highlightKeyword = new HighlightKeyword
+            var highlightKeyword = new ViewerRule
             {
+                Kind = ViewerRuleKind.HighlightKeyword,
                 Keyword = "警示",
                 ApplyToAllGroups = false
             };
-            dbContext.HighlightKeywords.Add(highlightKeyword);
-            dbContext.HighlightKeywordGroups.Add(new HighlightKeywordGroup
+            dbContext.ViewerRules.Add(highlightKeyword);
+            dbContext.ViewerRuleGroups.AddRange(
+                new ViewerRuleGroup { ViewerRule = highlightKeyword, GroupId = groupId },
+                new ViewerRuleGroup { ViewerRule = highlightKeyword, GroupId = "G2" });
+
+            var scopedUserRule = new ViewerRule
             {
-                HighlightKeyword = highlightKeyword,
+                Kind = ViewerRuleKind.HighlightUser,
+                UserId = userId,
+                ApplyToAllGroups = false
+            };
+            dbContext.ViewerRules.Add(scopedUserRule);
+            dbContext.ViewerRuleGroups.Add(new ViewerRuleGroup
+            {
+                ViewerRule = scopedUserRule,
                 GroupId = groupId
             });
-            dbContext.HighlightUsers.Add(new HighlightUser { UserId = userId, GroupId = groupId });
-            dbContext.HighlightUsers.Add(new HighlightUser { UserId = userId, GroupId = null });
+
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HighlightUser,
+                UserId = userId,
+                ApplyToAllGroups = true
+            });
 
             // G2 作為隔離驗證對照
             dbContext.Groups.Add(new Group
@@ -370,12 +387,14 @@ public class GroupDeletionTests : IDisposable
         Assert.Empty(await db.MessageContents.ToListAsync());
         Assert.Empty(await db.MessageContentBlobs.ToListAsync());
 
-        // 高亮規則：綁這個群組的兩筆都要清掉，「全部群組」那筆與關鍵字本體要留著
-        Assert.Equal(0, await db.HighlightKeywordGroups.CountAsync(g => g.GroupId == groupId));
-        Assert.Equal(0, await db.HighlightUsers.CountAsync(u => u.GroupId == groupId));
-        Assert.Equal(1, await db.HighlightUsers.CountAsync(u => u.GroupId == null));
-        Assert.True(await db.HighlightKeywords.AnyAsync(k => k.Keyword == "警示"));
-        Assert.Equal(2, dto.HighlightScopeCount);
+        // 規則範圍列：綁這個群組的兩筆都要清掉；僅適用此群組的人員規則因範圍清空而被刪除；
+        // 跨群的關鍵字規則與「全部群組」的人員規則要留著
+        Assert.Equal(0, await db.ViewerRuleGroups.CountAsync(g => g.GroupId == groupId));
+        Assert.Equal(1, await db.ViewerRuleGroups.CountAsync(g => g.GroupId == "G2"));
+        Assert.True(await db.ViewerRules.AnyAsync(r => r.Keyword == "警示"));
+        Assert.True(await db.ViewerRules.AnyAsync(r => r.Kind == ViewerRuleKind.HighlightUser && r.ApplyToAllGroups));
+        Assert.False(await db.ViewerRules.AnyAsync(r => r.Kind == ViewerRuleKind.HighlightUser && !r.ApplyToAllGroups));
+        Assert.Equal(2, dto.RuleScopeCount);
 
         // MaskKeywords 本體仍在
         Assert.True(await db.MaskKeywords.AnyAsync(k => k.Keyword == "機密"));
@@ -497,5 +516,107 @@ public class GroupDeletionTests : IDisposable
             var group = await db.Groups.AsNoTracking().SingleAsync(g => g.GroupId == groupId);
             Assert.Equal(newMessage.Id, group.LastMessageId);
         }
+    }
+
+    [Fact]
+    public async Task DeleteGroup_RuleOnlyScopedToTargetGroup_IsDeletedEntirely()
+    {
+        const string groupId = "G_ONLY";
+        await _fixture.SeedAsync(async db =>
+        {
+            db.Groups.Add(new Group { GroupId = groupId, GroupName = "測試群組", UpdatedAt = DateTimeOffset.UtcNow });
+            var rule = new ViewerRule
+            {
+                Kind = ViewerRuleKind.HighlightKeyword,
+                Keyword = "獨占關鍵字",
+                ApplyToAllGroups = false
+            };
+            db.ViewerRules.Add(rule);
+            db.ViewerRuleGroups.Add(new ViewerRuleGroup { ViewerRule = rule, GroupId = groupId });
+            await Task.CompletedTask;
+        });
+
+        var response = await _fixture.Client.DeleteAsync($"/api/groups/{groupId}");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        using var scope = _fixture.Factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
+
+        Assert.Empty(await db.ViewerRuleGroups.Where(g => g.GroupId == groupId).ToListAsync());
+        Assert.False(await db.ViewerRules.AnyAsync(r => r.Keyword == "獨占關鍵字"));
+    }
+
+    [Fact]
+    public async Task DeleteGroup_RuleScopedToMultipleGroups_PreservesRuleAndRemovesOnlyTargetScope()
+    {
+        const string g1 = "G_MULTI_1";
+        const string g2 = "G_MULTI_2";
+        await _fixture.SeedAsync(async db =>
+        {
+            var now = DateTimeOffset.UtcNow;
+            db.Groups.AddRange(
+                new Group { GroupId = g1, GroupName = "群組1", UpdatedAt = now },
+                new Group { GroupId = g2, GroupName = "群組2", UpdatedAt = now });
+            var rule = new ViewerRule
+            {
+                Kind = ViewerRuleKind.HighlightKeyword,
+                Keyword = "跨群關鍵字",
+                ApplyToAllGroups = false
+            };
+            db.ViewerRules.Add(rule);
+            db.ViewerRuleGroups.AddRange(
+                new ViewerRuleGroup { ViewerRule = rule, GroupId = g1 },
+                new ViewerRuleGroup { ViewerRule = rule, GroupId = g2 });
+            await Task.CompletedTask;
+        });
+
+        var response = await _fixture.Client.DeleteAsync($"/api/groups/{g1}");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        using var scope = _fixture.Factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
+
+        var rule = await db.ViewerRules.Include(r => r.Groups).FirstOrDefaultAsync(r => r.Keyword == "跨群關鍵字");
+        Assert.NotNull(rule);
+        var remainingGroup = Assert.Single(rule!.Groups);
+        Assert.Equal(g2, remainingGroup.GroupId);
+    }
+
+    [Fact]
+    public async Task DeleteGroup_ApplyToAllGroupsRule_RemainsCompletelyUnaffected()
+    {
+        const string groupId = "G_ALL_TEST";
+        await _fixture.SeedAsync(async db =>
+        {
+            db.Groups.Add(new Group { GroupId = groupId, GroupName = "測試群組", UpdatedAt = DateTimeOffset.UtcNow });
+            db.ViewerRules.AddRange(
+                new ViewerRule
+                {
+                    Kind = ViewerRuleKind.HighlightKeyword,
+                    Keyword = "全域關鍵字",
+                    ApplyToAllGroups = true
+                },
+                new ViewerRule
+                {
+                    Kind = ViewerRuleKind.HighlightUser,
+                    UserId = "U_GLOBAL",
+                    ApplyToAllGroups = true
+                });
+            await Task.CompletedTask;
+        });
+
+        var response = await _fixture.Client.DeleteAsync($"/api/groups/{groupId}");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        using var scope = _fixture.Factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
+
+        var kwRule = await db.ViewerRules.FirstOrDefaultAsync(r => r.Keyword == "全域關鍵字");
+        Assert.NotNull(kwRule);
+        Assert.True(kwRule!.ApplyToAllGroups);
+
+        var userRule = await db.ViewerRules.FirstOrDefaultAsync(r => r.UserId == "U_GLOBAL");
+        Assert.NotNull(userRule);
+        Assert.True(userRule!.ApplyToAllGroups);
     }
 }

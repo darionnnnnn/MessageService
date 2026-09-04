@@ -366,17 +366,18 @@ public class SettingsController(
             return BadRequest("Keyword is required.");
         }
 
-        var keyword = new HighlightKeyword
+        var rule = new ViewerRule
         {
+            Kind = ViewerRuleKind.HighlightKeyword,
             Keyword = dto.Keyword,
             ApplyToAllGroups = dto.ApplyToAllGroups
         };
-        ApplyHighlightGroupSelection(keyword, dto);
+        ApplyHighlightGroupSelection(rule, dto);
 
-        dbContext.HighlightKeywords.Add(keyword);
+        dbContext.ViewerRules.Add(rule);
         await dbContext.SaveChangesAsync(cancellationToken);
 
-        return Ok(ToHighlightKeywordDto(keyword));
+        return Ok(ToHighlightKeywordDto(rule));
     }
 
     [HttpPut("highlight-keywords/{id:int}")]
@@ -388,35 +389,35 @@ public class SettingsController(
             return BadRequest("Keyword is required.");
         }
 
-        var keyword = await dbContext.HighlightKeywords
-            .Include(k => k.Groups)
-            .FirstOrDefaultAsync(k => k.Id == id, cancellationToken);
+        var rule = await dbContext.ViewerRules
+            .Include(r => r.Groups)
+            .FirstOrDefaultAsync(r => r.Id == id && r.Kind == ViewerRuleKind.HighlightKeyword, cancellationToken);
 
-        if (keyword is null)
+        if (rule is null)
         {
             return NotFound();
         }
 
-        keyword.Keyword = dto.Keyword;
-        keyword.ApplyToAllGroups = dto.ApplyToAllGroups;
-        dbContext.HighlightKeywordGroups.RemoveRange(keyword.Groups);
-        keyword.Groups.Clear();
-        ApplyHighlightGroupSelection(keyword, dto);
+        rule.Keyword = dto.Keyword;
+        rule.ApplyToAllGroups = dto.ApplyToAllGroups;
+        dbContext.ViewerRuleGroups.RemoveRange(rule.Groups);
+        rule.Groups.Clear();
+        ApplyHighlightGroupSelection(rule, dto);
 
         await dbContext.SaveChangesAsync(cancellationToken);
-        return Ok(ToHighlightKeywordDto(keyword));
+        return Ok(ToHighlightKeywordDto(rule));
     }
 
     [HttpDelete("highlight-keywords/{id:int}")]
     public async Task<IActionResult> DeleteHighlightKeyword(int id, CancellationToken cancellationToken)
     {
-        var keyword = await dbContext.HighlightKeywords.FirstOrDefaultAsync(k => k.Id == id, cancellationToken);
-        if (keyword is null)
+        var rule = await dbContext.ViewerRules.FirstOrDefaultAsync(r => r.Id == id && r.Kind == ViewerRuleKind.HighlightKeyword, cancellationToken);
+        if (rule is null)
         {
             return NotFound();
         }
 
-        dbContext.HighlightKeywords.Remove(keyword);
+        dbContext.ViewerRules.Remove(rule);
         await dbContext.SaveChangesAsync(cancellationToken);
         return NoContent();
     }
@@ -437,10 +438,13 @@ public class SettingsController(
             return BadRequest("UserId is required.");
         }
 
-        var existing = await dbContext.HighlightUsers
-            .FirstOrDefaultAsync(
-                u => u.UserId == dto.UserId && (dto.GroupId == null ? u.GroupId == null : u.GroupId == dto.GroupId),
-                cancellationToken);
+        var query = dbContext.ViewerRules
+            .Include(r => r.Groups)
+            .Where(r => r.Kind == ViewerRuleKind.HighlightUser && r.UserId == dto.UserId);
+
+        var existing = dto.GroupId == null
+            ? await query.FirstOrDefaultAsync(r => r.ApplyToAllGroups, cancellationToken)
+            : await query.FirstOrDefaultAsync(r => !r.ApplyToAllGroups && r.Groups.Any(g => g.GroupId == dto.GroupId), cancellationToken);
 
         if (existing is not null)
         {
@@ -448,28 +452,33 @@ public class SettingsController(
             return Ok(existingDto);
         }
 
-        var user = new HighlightUser
+        var rule = new ViewerRule
         {
+            Kind = ViewerRuleKind.HighlightUser,
             UserId = dto.UserId,
-            GroupId = dto.GroupId
+            ApplyToAllGroups = dto.GroupId == null
         };
-        dbContext.HighlightUsers.Add(user);
+        if (dto.GroupId != null)
+        {
+            rule.Groups.Add(new ViewerRuleGroup { GroupId = dto.GroupId });
+        }
+        dbContext.ViewerRules.Add(rule);
         await dbContext.SaveChangesAsync(cancellationToken);
 
-        var createdDto = await ResolveHighlightUserDtoAsync(user, cancellationToken);
+        var createdDto = await ResolveHighlightUserDtoAsync(rule, cancellationToken);
         return Ok(createdDto);
     }
 
     [HttpDelete("highlight-users/{id:int}")]
     public async Task<IActionResult> DeleteHighlightUser(int id, CancellationToken cancellationToken)
     {
-        var user = await dbContext.HighlightUsers.FirstOrDefaultAsync(u => u.Id == id, cancellationToken);
-        if (user is null)
+        var rule = await dbContext.ViewerRules.FirstOrDefaultAsync(r => r.Id == id && r.Kind == ViewerRuleKind.HighlightUser, cancellationToken);
+        if (rule is null)
         {
             return NotFound();
         }
 
-        dbContext.HighlightUsers.Remove(user);
+        dbContext.ViewerRules.Remove(rule);
         await dbContext.SaveChangesAsync(cancellationToken);
         return NoContent();
     }
@@ -510,16 +519,17 @@ public class SettingsController(
 
     private async Task<List<HighlightKeywordDto>> LoadHighlightKeywordDtosAsync(CancellationToken cancellationToken)
     {
-        var keywords = await dbContext.HighlightKeywords
+        var rules = await dbContext.ViewerRules
             .AsNoTracking()
-            .Include(k => k.Groups)
-            .OrderBy(k => k.Id)
+            .Include(r => r.Groups)
+            .Where(r => r.Kind == ViewerRuleKind.HighlightKeyword)
+            .OrderBy(r => r.Id)
             .ToListAsync(cancellationToken);
 
-        return keywords.Select(ToHighlightKeywordDto).ToList();
+        return rules.Select(ToHighlightKeywordDto).ToList();
     }
 
-    private static void ApplyHighlightGroupSelection(HighlightKeyword keyword, UpsertHighlightKeywordDto dto)
+    private static void ApplyHighlightGroupSelection(ViewerRule rule, UpsertHighlightKeywordDto dto)
     {
         if (dto.ApplyToAllGroups || dto.GroupIds is null)
         {
@@ -528,27 +538,36 @@ public class SettingsController(
 
         foreach (var groupId in dto.GroupIds.Distinct())
         {
-            keyword.Groups.Add(new HighlightKeywordGroup { GroupId = groupId });
+            rule.Groups.Add(new ViewerRuleGroup { GroupId = groupId });
         }
     }
 
-    private static HighlightKeywordDto ToHighlightKeywordDto(HighlightKeyword keyword) => new(
-        keyword.Id,
-        keyword.Keyword,
-        keyword.ApplyToAllGroups,
-        keyword.Groups.Select(g => g.GroupId).ToList());
+    private static HighlightKeywordDto ToHighlightKeywordDto(ViewerRule rule) => new(
+        rule.Id,
+        rule.Keyword ?? string.Empty,
+        rule.ApplyToAllGroups,
+        rule.Groups.Select(g => g.GroupId).ToList());
 
     private async Task<List<HighlightUserDto>> LoadHighlightUserDtosAsync(CancellationToken cancellationToken)
     {
-        var users = await dbContext.HighlightUsers
+        var rules = await dbContext.ViewerRules
             .AsNoTracking()
-            .OrderBy(u => u.Id)
+            .Include(r => r.Groups)
+            .Where(r => r.Kind == ViewerRuleKind.HighlightUser)
+            .OrderBy(r => r.Id)
             .ToListAsync(cancellationToken);
 
-        if (users.Count == 0)
+        if (rules.Count == 0)
         {
             return [];
         }
+
+        var users = rules.Select(r => new
+        {
+            r.Id,
+            UserId = r.UserId ?? string.Empty,
+            GroupId = r.ApplyToAllGroups ? null : r.Groups.FirstOrDefault()?.GroupId
+        }).ToList();
 
         var userIds = users.Select(u => u.UserId).Distinct().ToList();
         var groupIds = users.Where(u => u.GroupId != null).Select(u => u.GroupId!).Distinct().ToList();
@@ -629,10 +648,10 @@ public class SettingsController(
 
     /// <summary>單筆高亮人員的 DTO 解析。名稱與群組名的解析規則只在
     /// <see cref="LoadHighlightUserDtosAsync"/> 寫一份，這裡直接複用後挑出目標那一筆——
-    /// HighlightUsers 是使用者手動維護的小表，整批載入的成本遠低於維護兩份會漂移的解析邏輯。</summary>
-    private async Task<HighlightUserDto> ResolveHighlightUserDtoAsync(HighlightUser user, CancellationToken cancellationToken)
+    /// ViewerRules 是使用者手動維護的小表，整批載入的成本遠低於維護兩份會漂移的解析邏輯。</summary>
+    private async Task<HighlightUserDto> ResolveHighlightUserDtoAsync(ViewerRule rule, CancellationToken cancellationToken)
     {
         var all = await LoadHighlightUserDtosAsync(cancellationToken);
-        return all.First(u => u.Id == user.Id);
+        return all.First(u => u.Id == rule.Id);
     }
 }

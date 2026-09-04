@@ -72,8 +72,8 @@ public class HighlightSettingsTests : IDisposable
 
         using var scope = _fixture.Factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
-        var groupRows = await db.HighlightKeywordGroups
-            .Where(g => g.HighlightKeywordId == created.Id)
+        var groupRows = await db.ViewerRuleGroups
+            .Where(g => g.ViewerRuleId == created.Id)
             .ToListAsync();
         Assert.Single(groupRows);
         Assert.Equal("G1", groupRows[0].GroupId);
@@ -94,8 +94,8 @@ public class HighlightSettingsTests : IDisposable
 
         using var scope = _fixture.Factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
-        var groupCount = await db.HighlightKeywordGroups
-            .CountAsync(g => g.HighlightKeywordId == created.Id);
+        var groupCount = await db.ViewerRuleGroups
+            .CountAsync(g => g.ViewerRuleId == created.Id);
         Assert.Equal(0, groupCount);
     }
 
@@ -188,7 +188,7 @@ public class HighlightSettingsTests : IDisposable
 
         using var scope = _fixture.Factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
-        var dbCount = await db.HighlightUsers.CountAsync(u => u.UserId == "U1");
+        var dbCount = await db.ViewerRules.CountAsync(r => r.Kind == ViewerRuleKind.HighlightUser && r.UserId == "U1");
         Assert.Equal(1, dbCount);
     }
 
@@ -208,7 +208,7 @@ public class HighlightSettingsTests : IDisposable
 
         using var scope = _fixture.Factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
-        var dbCount = await db.HighlightUsers.CountAsync(u => u.UserId == "U1");
+        var dbCount = await db.ViewerRules.CountAsync(r => r.Kind == ViewerRuleKind.HighlightUser && r.UserId == "U1");
         Assert.Equal(2, dbCount);
     }
 
