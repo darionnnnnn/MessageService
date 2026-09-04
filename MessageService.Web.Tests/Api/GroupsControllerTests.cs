@@ -677,4 +677,287 @@ public class GroupsControllerTests : IDisposable
         Assert.False(u2.ProfileResolved);
         Assert.Equal("U2", u2.DisplayName);
     }
+
+    [Fact]
+    public async Task ProfileResolved_True_WhenNameIsSetAndGroupHasPicture()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.Groups.Add(new Group
+            {
+                GroupId = "G1",
+                GroupName = "測試群組",
+                PictureUrl = "https://example.com/pic.jpg",
+                Picture = new GroupPicture { GroupId = "G1", Content = [1, 2, 3] },
+                UpdatedAt = now
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "hi",
+                EventTimestamp = now, ReceivedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var groups = await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups");
+        var g = Assert.Single(groups!);
+        Assert.True(g.ProfileResolved);
+        Assert.Equal("測試群組", g.DisplayName);
+        Assert.Equal("api/groups/G1/avatar", g.PictureUrl);
+
+        var single = await _fixture.Client.GetFromJsonAsync<GroupDto>("/api/groups/G1");
+        Assert.NotNull(single);
+        Assert.True(single!.ProfileResolved);
+    }
+
+    [Fact]
+    public async Task ProfileResolved_True_WhenNameIsSetAndPictureUrlIsEmpty()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.Groups.Add(new Group
+            {
+                GroupId = "G1",
+                GroupName = "無相片群組",
+                PictureUrl = null,
+                UpdatedAt = now
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "hi",
+                EventTimestamp = now, ReceivedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var groups = await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups");
+        var g = Assert.Single(groups!);
+        Assert.True(g.ProfileResolved);
+        Assert.Equal("無相片群組", g.DisplayName);
+        Assert.Null(g.PictureUrl);
+
+        var single = await _fixture.Client.GetFromJsonAsync<GroupDto>("/api/groups/G1");
+        Assert.NotNull(single);
+        Assert.True(single!.ProfileResolved);
+    }
+
+    [Fact]
+    public async Task ProfileResolved_True_WhenPictureFetchedUrlMatchesPictureUrlWithoutPicture()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.Groups.Add(new Group
+            {
+                GroupId = "G1",
+                GroupName = "已試抓群組",
+                PictureUrl = "https://example.com/failed_pic.jpg",
+                PictureFetchedUrl = "https://example.com/failed_pic.jpg",
+                UpdatedAt = now
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "hi",
+                EventTimestamp = now, ReceivedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var groups = await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups");
+        var g = Assert.Single(groups!);
+        Assert.True(g.ProfileResolved);
+        Assert.Null(g.PictureUrl);
+
+        var single = await _fixture.Client.GetFromJsonAsync<GroupDto>("/api/groups/G1");
+        Assert.NotNull(single);
+        Assert.True(single!.ProfileResolved);
+    }
+
+    [Fact]
+    public async Task ProfileResolved_False_WhenGroupNameIsNull()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.Groups.Add(new Group
+            {
+                GroupId = "G1",
+                GroupName = null,
+                PictureUrl = null,
+                UpdatedAt = now
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "hi",
+                EventTimestamp = now, ReceivedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var groups = await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups");
+        var g = Assert.Single(groups!);
+        Assert.False(g.ProfileResolved);
+        Assert.Equal("G1", g.DisplayName);
+
+        var single = await _fixture.Client.GetFromJsonAsync<GroupDto>("/api/groups/G1");
+        Assert.NotNull(single);
+        Assert.False(single!.ProfileResolved);
+        Assert.Equal("G1", single.DisplayName);
+    }
+
+    [Fact]
+    public async Task ProfileResolved_False_WhenPictureUrlNotFetchedAndNoPicture()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.Groups.Add(new Group
+            {
+                GroupId = "G1",
+                GroupName = "待抓圖群組",
+                PictureUrl = "https://example.com/new.jpg",
+                PictureFetchedUrl = "https://example.com/old.jpg",
+                UpdatedAt = now
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "hi",
+                EventTimestamp = now, ReceivedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var groups = await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups");
+        var g = Assert.Single(groups!);
+        Assert.False(g.ProfileResolved);
+
+        var single = await _fixture.Client.GetFromJsonAsync<GroupDto>("/api/groups/G1");
+        Assert.NotNull(single);
+        Assert.False(single!.ProfileResolved);
+    }
+
+    [Fact]
+    public async Task GetGroup_ExistingGroup_ReturnsOkAndFieldsMatchList()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.Groups.Add(new Group
+            {
+                GroupId = "G1",
+                GroupName = "一致性群組",
+                PictureUrl = "https://example.com/pic.jpg",
+                Picture = new GroupPicture { GroupId = "G1", Content = [1, 2, 3] },
+                MemberCount = 25,
+                UpdatedAt = now
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "hi",
+                EventTimestamp = now, ReceivedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var groups = await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups");
+        var listGroup = Assert.Single(groups!);
+
+        var singleResponse = await _fixture.Client.GetAsync("/api/groups/G1");
+        Assert.Equal(System.Net.HttpStatusCode.OK, singleResponse.StatusCode);
+        var singleGroup = await singleResponse.Content.ReadFromJsonAsync<GroupDto>();
+        Assert.NotNull(singleGroup);
+
+        Assert.Equal(listGroup.DisplayName, singleGroup!.DisplayName);
+        Assert.Equal(listGroup.PictureUrl, singleGroup.PictureUrl);
+        Assert.Equal(listGroup.ProfileResolved, singleGroup.ProfileResolved);
+        Assert.Equal(listGroup.MemberCount, singleGroup.MemberCount);
+    }
+
+    [Fact]
+    public async Task GetGroup_NonExistentGroup_ReturnsNotFound()
+    {
+        var response = await _fixture.Client.GetAsync("/api/groups/NON_EXISTENT");
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task GetGroup_GroupWithoutMessages_ReturnsOkWithZeroUnreadAndNullPreview()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.Groups.Add(new Group
+            {
+                GroupId = "G_EMPTY",
+                GroupName = "無訊息群組",
+                PictureUrl = null,
+                MemberCount = 5,
+                LastMessageId = null,
+                LastMessageAt = null,
+                UpdatedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var response = await _fixture.Client.GetAsync("/api/groups/G_EMPTY");
+        Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+
+        var group = await response.Content.ReadFromJsonAsync<GroupDto>();
+        Assert.NotNull(group);
+        Assert.Equal("G_EMPTY", group!.GroupId);
+        Assert.Equal("無訊息群組", group.DisplayName);
+        Assert.Equal(0, group.UnreadCount);
+        Assert.Null(group.LastMessagePreview);
+        Assert.Equal(0, group.LastMessageId);
+        Assert.Null(group.LastMessageAt);
+        Assert.Equal(5, group.MemberCount);
+        Assert.True(group.ProfileResolved);
+    }
+
+    /// <summary>單筆端點的成員數回退規則必須跟清單那支一致：前端拿這支的回應就地更新側欄
+    /// 那一列，兩支算法不同的話成員數會在輪詢之間來回跳動。</summary>
+    [Fact]
+    public async Task GetGroup_WhenMemberCountIsNull_FallsBackToCachedGroupMembersCount()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.Groups.Add(new Group
+            {
+                GroupId = "G1",
+                GroupName = "工作群組A",
+                MemberCount = null,
+                UpdatedAt = now
+            });
+            dbContext.GroupMembers.Add(new GroupMember
+            {
+                GroupId = "G1",
+                UserId = "U1",
+                DisplayName = "User 1",
+                UpdatedAt = now
+            });
+            dbContext.GroupMembers.Add(new GroupMember
+            {
+                GroupId = "G1",
+                UserId = "U2",
+                DisplayName = "User 2",
+                UpdatedAt = now
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "hi",
+                EventTimestamp = now, ReceivedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var listGroup = Assert.Single(
+            (await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups"))!);
+        var singleGroup = await _fixture.Client.GetFromJsonAsync<GroupDto>("/api/groups/G1");
+
+        Assert.Equal(2, singleGroup!.MemberCount);
+        Assert.Equal(listGroup.MemberCount, singleGroup.MemberCount);
+    }
 }

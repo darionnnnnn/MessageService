@@ -45,6 +45,49 @@ public class GroupsController(
         return await BuildGroupListAsync(request?.Read ?? new Dictionary<string, long>(), cancellationToken);
     }
 
+    /// <summary>查詢單一群組的名稱與頭貼解析狀態，供前端在名稱尚未解析時進行輪詢。</summary>
+    [HttpGet("{groupId}")]
+    public async Task<ActionResult<GroupDto>> GetGroup(string groupId, CancellationToken cancellationToken)
+    {
+        var group = await dbContext.Groups
+            .AsNoTracking()
+            .Where(g => g.GroupId == groupId)
+            .Select(g => new
+            {
+                g.GroupId,
+                g.GroupName,
+                g.PictureUrl,
+                g.PictureFetchedUrl,
+                HasPicture = g.Picture != null,
+                g.LastMessageId,
+                g.LastMessageAt,
+                g.MemberCount
+            })
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (group is null)
+        {
+            return NotFound();
+        }
+
+        // 成員數的回退規則必須跟清單那支一模一樣（LINE 的真實人數優先，沒抓到才用已快取的
+        // 發言成員數）——前端拿這支的回應就地更新側欄那一列，兩支算法不同的話，成員數會在
+        // 這支輪詢後掉成 0、再被十秒一次的側欄輪詢改回來，看起來就是數字在閃
+        var memberCount = group.MemberCount
+            ?? await dbContext.GroupMembers.CountAsync(m => m.GroupId == groupId, cancellationToken);
+
+        return Ok(new GroupDto(
+            group.GroupId,
+            ResolveDisplayName(group.GroupId, group.GroupName),
+            ResolvePictureUrl(group.GroupId, group.HasPicture),
+            null,
+            group.LastMessageId == null ? null : group.LastMessageAt,
+            memberCount,
+            group.LastMessageId ?? 0,
+            0,
+            IsProfileResolved(group.GroupName, group.PictureUrl, group.HasPicture, group.PictureFetchedUrl)));
+    }
+
     /// <summary>刪除指定群組的全部歷史訊息，保留群組本體與快取。</summary>
     [HttpDelete("{groupId}/messages")]
     public async Task<ActionResult<GroupDeletionResultDto>> DeleteMessages(
@@ -152,7 +195,16 @@ public class GroupsController(
         var groups = await dbContext.Groups
             .AsNoTracking()
             .Where(g => g.LastMessageId != null)
-            .Select(g => new { g.GroupId, g.GroupName, HasPicture = g.Picture != null, LastMessageId = g.LastMessageId!.Value, g.MemberCount })
+            .Select(g => new
+            {
+                g.GroupId,
+                g.GroupName,
+                g.PictureUrl,
+                g.PictureFetchedUrl,
+                HasPicture = g.Picture != null,
+                LastMessageId = g.LastMessageId!.Value,
+                g.MemberCount
+            })
             .ToListAsync(cancellationToken);
 
         if (groups.Count == 0)
@@ -222,13 +274,14 @@ public class GroupsController(
 
             result.Add(new GroupDto(
                 g.GroupId,
-                g.GroupName ?? g.GroupId,
-                g.HasPicture ? $"api/groups/{g.GroupId}/avatar" : null,
+                ResolveDisplayName(g.GroupId, g.GroupName),
+                ResolvePictureUrl(g.GroupId, g.HasPicture),
                 preview,
                 lastMessage.EventTimestamp,
                 memberCount,
                 lastMessage.Id,
-                unreadByGroup.GetValueOrDefault(g.GroupId, 0)));
+                unreadByGroup.GetValueOrDefault(g.GroupId, 0),
+                IsProfileResolved(g.GroupName, g.PictureUrl, g.HasPicture, g.PictureFetchedUrl)));
         }
 
         return Ok(result.OrderByDescending(g => g.LastMessageAt).ToList());
@@ -267,5 +320,20 @@ public class GroupsController(
         }
 
         return actual;
+    }
+
+    private static string ResolveDisplayName(string groupId, string? groupName) =>
+        groupName ?? groupId;
+
+    private static string? ResolvePictureUrl(string groupId, bool hasPicture) =>
+        hasPicture ? $"api/groups/{groupId}/avatar" : null;
+
+    private static bool IsProfileResolved(string? groupName, string? pictureUrl, bool hasPicture, string? pictureFetchedUrl)
+    {
+        var nameResolved = !string.IsNullOrWhiteSpace(groupName);
+        var avatarResolved = string.IsNullOrWhiteSpace(pictureUrl)
+            || hasPicture
+            || pictureFetchedUrl == pictureUrl;
+        return nameResolved && avatarResolved;
     }
 }
