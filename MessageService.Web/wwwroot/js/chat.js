@@ -5,10 +5,16 @@
     // 側欄（新群組/預覽/排序）不需要跟訊息輪詢一樣即時，且 /api/groups 一次要跑好幾個查詢，
     // 沒必要用同一個頻率打
     const GROUP_POLL_INTERVAL_MS = 10000;
-    // 尚未解析成員（名稱與頭貼）的就地更新輪詢間隔
-    const MEMBER_POLL_INTERVAL_MS = 30000;
-    // 同一個成員最多試這麼多輪就放棄（30 秒 × 10 ＝ 5 分鐘），避免解析不到的人被無限期輪詢
+    // 尚未解析的名稱／頭貼（成員與群組本身）跟著 3 秒的訊息輪詢一起查，不另開計時器。
+    // 剛進一個新群組時後端多半正在背景抓名稱，前幾輪查得密一點，畫面上的 Id 才會很快換成名字；
+    // 之後降頻，避免「本來就解析不到的對象」長期每 3 秒打一次 API
+    const PROFILE_FAST_POLL_ROUNDS = 5;
+    // 降頻後每幾輪訊息輪詢查一次（10 × 3 秒 ＝ 30 秒）
+    const PROFILE_SLOW_POLL_EVERY = 10;
+    // 同一個成員最多試這麼多輪就放棄，避免解析不到的人被無限期輪詢
     const MEMBER_RESOLVE_MAX_ATTEMPTS = 10;
+    // 目前群組的名稱／頭貼最多試這麼多輪就放棄，語意同上
+    const GROUP_RESOLVE_MAX_ATTEMPTS = 10;
     const NEAR_BOTTOM_THRESHOLD_PX = 80;
     const NEAR_TOP_THRESHOLD_PX = 40;
     const INITIAL_DAYS = 3;
@@ -84,6 +90,12 @@
         pendingMemberIds: new Set(),
         memberResolveAttempts: new Map(),
         memberPolling: false,
+        // 名稱／頭貼解析輪詢的節奏：tick 是訊息輪詢的計數，round 是實際查過幾輪。
+        // 兩者在沒有待解析對象時歸零，下次進到新群組才會重新從密集節奏開始
+        profilePollTick: 0,
+        profilePollRound: 0,
+        groupResolveAttempts: 0,
+        groupProfilePolling: false,
         chatHeaderData: null,
         lastAppendedDateKey: null,
         lastAppendedSenderId: null,
@@ -1755,7 +1767,9 @@
         state.chatHeaderData = group ? {
             displayName: group.displayName,
             pictureUrl: group.pictureUrl,
-            memberCount: group.memberCount
+            memberCount: group.memberCount,
+            // 後端說名稱與頭貼都還沒定案時，pollPendingProfiles 會用比側欄快的節奏追查這一個群組
+            profileResolved: group.profileResolved
         } : null;
 
         els.chatHeaderAvatar.replaceWith(buildAvatarElement('chat-header-avatar', {
@@ -1775,7 +1789,10 @@
         }
         return state.chatHeaderData.displayName !== group.displayName ||
                state.chatHeaderData.pictureUrl !== group.pictureUrl ||
-               state.chatHeaderData.memberCount !== group.memberCount;
+               state.chatHeaderData.memberCount !== group.memberCount ||
+               // 也要看解析旗標：頭貼從「還沒抓到」變成「試過但拿不到」時前三個欄位都不會動，
+               // 漏掉這條的話 pollPendingProfiles 會一直以為還沒解析完而白查到次數用盡
+               state.chatHeaderData.profileResolved !== group.profileResolved;
     }
 
     // === 訊息搜尋 ===
@@ -2103,6 +2120,10 @@
         state.pendingContentIds.clear();
         state.pendingMemberIds.clear();
         state.memberResolveAttempts.clear();
+        // 換群組就把解析節奏歸零，新群組的名稱／頭貼要從最密的節奏重新追
+        state.profilePollTick = 0;
+        state.profilePollRound = 0;
+        state.groupResolveAttempts = 0;
         state.lastAppendedDateKey = null;
         state.lastAppendedSenderId = null;
     }
@@ -2270,6 +2291,7 @@
                 }
             }
             await pollPendingStatuses(token);
+            await pollPendingProfiles(token);
             setConnectionOk(true);
         } catch {
             setConnectionOk(false);
@@ -2302,11 +2324,70 @@
         }
     }
 
-    async function pollPendingMembers() {
+    // 名稱／頭貼的解析輪詢總入口，掛在 3 秒的訊息輪詢尾巴上（比照 pollPendingStatuses 的做法），
+    // 不另開計時器。節奏：前 PROFILE_FAST_POLL_ROUNDS 輪每次都查，之後每
+    // PROFILE_SLOW_POLL_EVERY 輪查一次。沒有待解析對象時把節奏歸零，下次進新群組重新開始
+    async function pollPendingProfiles(token) {
+        const needsMembers = state.pendingMemberIds.size > 0;
+        const needsGroup = state.chatHeaderData?.profileResolved === false
+            && state.groupResolveAttempts < GROUP_RESOLVE_MAX_ATTEMPTS;
+
+        if (!needsMembers && !needsGroup) {
+            state.profilePollTick = 0;
+            state.profilePollRound = 0;
+            return;
+        }
+
+        state.profilePollTick++;
+        if (state.profilePollRound >= PROFILE_FAST_POLL_ROUNDS
+            && state.profilePollTick % PROFILE_SLOW_POLL_EVERY !== 0) {
+            return;
+        }
+        state.profilePollRound++;
+
+        if (needsMembers) {
+            await pollPendingMembers(token);
+        }
+        if (needsGroup) {
+            await pollGroupProfile(token);
+        }
+    }
+
+    // 目前開著的群組本身的名稱／頭貼還沒定案時，查這一個群組就好，不必整份側欄重取。
+    // 解析完成的那一刻順手刷新一次側欄，讓側欄那一列的名稱與頭貼同步跟上——側欄列的組裝
+    // 只在 renderGroupList 一個地方，這裡不自己動 DOM，避免同一份渲染邏輯出現第二份
+    async function pollGroupProfile(token) {
+        if (state.groupProfilePolling) {
+            return;
+        }
+        state.groupProfilePolling = true;
+        try {
+            const groupId = state.groupId;
+            state.groupResolveAttempts++;
+            const group = await fetchJson(`api/groups/${encodeURIComponent(groupId)}`);
+            if (token !== state.requestToken || groupId !== state.groupId) {
+                return;
+            }
+            if (hasHeaderChanged(group)) {
+                updateChatHeader(group);
+            } else {
+                state.chatHeaderData.profileResolved = group.profileResolved;
+            }
+            if (group.profileResolved) {
+                state.groupResolveAttempts = GROUP_RESOLVE_MAX_ATTEMPTS;
+                await refreshGroupList();
+            }
+        } catch {
+            // 靜默略過，下一輪再試；次數已經加過，不會無限重試
+        } finally {
+            state.groupProfilePolling = false;
+        }
+    }
+
+    async function pollPendingMembers(token) {
         if (!state.groupId || document.hidden || state.memberPolling || state.pendingMemberIds.size === 0) {
             return;
         }
-        const token = state.requestToken;
         state.memberPolling = true;
         try {
             const pendingArray = Array.from(state.pendingMemberIds);
@@ -2879,7 +2960,6 @@
         loadGroups().catch(() => setConnectionOk(false));
         setInterval(pollNewer, POLL_INTERVAL_MS);
         setInterval(pollGroups, GROUP_POLL_INTERVAL_MS);
-        setInterval(pollPendingMembers, MEMBER_POLL_INTERVAL_MS);
         checkDatabaseFallback();
     }
 

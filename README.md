@@ -120,9 +120,10 @@ StickerContentBackfillService（啟動時替既有貼圖訊息補出 Pending 內
 | `ContentDownload:MaxPendingIdsPerScan` | 單輪掃描最多撈多少待處理內容（預設 5000，Id 小的先處理），其餘留給下一輪。沒有上限時大量積壓會整包進記憶體，SQL Server 端還會撞上 2100 個查詢參數的硬限制。撞到上限時記一筆 log：有週期重掃時是 Information，`RequeueIntervalMinutes` 設 0 時沒有下一輪可等，改記 Warning |
 | `Database:SqliteBusyTimeoutMs` | SQLite 寫鎖被別的行程佔用時最多等這麼久（預設 30000 毫秒）。WAL 只讓讀寫不互相阻塞，寫／寫仍是全庫互斥 |
 | `ProfileCache:RefreshAfter` | 群組/成員名稱快取的過期時間（預設 7 天） |
-| `ProfileCache:FailureRetryAfter` | LINE profile API 失敗後的程序內冷卻時間（預設 10 分鐘），避免暫時性故障被每則訊息放大成持續性的無效呼叫。只套用在打 LINE 的失敗；查快取狀態的**內部通道**（Edge 打 Core）失敗固定冷卻 30 秒，錯誤訊息標的是內部通道的目標 |
+| `ProfileCache:FailureRetryAfter` | LINE profile API 連續失敗時的**最長**程序內冷卻時間（預設 10 分鐘）。暫時性失敗走漸進退避 10 秒 → 30 秒 → 2 分鐘 → 這個值，成功即歸零；前三檔到期由服務自己把任務重新入列，不必等下一則訊息。HTTP 404（bot 被踢出群組、成員退群）直接用這個最長值且不計入連續失敗次數。只套用在打 LINE 的失敗；查快取狀態的**內部通道**（Edge 打 Core）失敗固定冷卻 30 秒，錯誤訊息標的是內部通道的目標 |
 | `ProfileCache:BackfillIntervalMinutes` | 背景補刷掃描的間隔（預設 15 分鐘，0 表示只在啟動時掃一次）。挑出已過期、或有來源網址但圖檔尚未成功下載的群組／成員丟回刷新佇列，補上「安靜的群組不會被新訊息觸發刷新」的缺口；只挑側欄看得見的群組，群組最多佔一半名額、其餘給成員。只在 `Line:OutboundHere=true` 的主機上跑，拓撲差異見 [docs/DEPLOYMENT-MODES.md](docs/DEPLOYMENT-MODES.md) |
 | `ProfileCache:BackfillMaxPerScan` | 單輪掃描最多入列的候選筆數（群組與成員合計，預設 50；0 或負數＝停用補刷） |
+| `ProfileCache:MaxConcurrency` | 同時處理幾筆名稱／頭貼刷新工作（預設 3，夾在 1～10；LINE API 有限流，不宜調高）。bot 剛加入群組時「群組＋每位發言成員」會同時湧入佇列，並行處理讓第一批人的名字不必排隊等前面全部打完 |
 | `Encryption:Enabled` / `Key` / `SearchWindowDays` | 應用層欄位加密開關與金鑰，見 [docs/ENCRYPTION.md](docs/ENCRYPTION.md)。所有直連資料庫的主機 `Key` 必須完全一致 |
 
 開發環境設定機密（在 `MessageService.Web/` 目錄下）：
@@ -159,7 +160,7 @@ dotnet user-secrets set "Line:ChannelAccessToken" "<你的 access token>"
 - **每台裝置各自的偏好（localStorage，刻意不進 DB）**：`chat-highlight-flow`（高亮邊框要不要流動，預設開）與 `chat-highlight-colors`（邊框顏色，`#rrggbb` 陣列，1–8 色，順序即漸層順序，預設四色為 LINE 綠／琥珀黃／珊瑚紅／紫）、`chat-highlight-opacity`（高亮強度，0.1–1.0、步進 0.05、預設 0.5；邊框漸層每個顏色都套這個透明度，光暈固定是它的 0.7 倍）。與字級、全版面同類：影響的是呈現而非資料是否外流
 - **側欄未讀數**：每群組的「最後已讀訊息 Id」記在 localStorage（`chat-read-state`，每台裝置各自算，不進 DB），輪詢 `POST /api/groups/list` 用 body 帶上基準由後端計數（上限 99+）。開著的群組視為已讀（切入群組、新訊息接進畫面時都會推進基準）；本裝置第一次看到的群組直接以最後一則為基準（不會初次開啟整排 99+）；已消失的群組基準自動清掉
 - **聊天面板**：標頭白底＋細分隔線（`--line-header-bg`/`--line-header-border`，仿 LINE 桌面版，與藍色訊息區明確分界；群組頭貼＋名稱＋成員數＋🔍搜尋＋「Aa」字級下拉）；訊息泡泡首顆帶指向頭貼的小尾巴（左上角、跟著字級用 em 縮放，避免大字級時圓角比尾巴大造成脫節）、時間戳貼泡泡外側；同一人連續訊息間距收緊、換人／換日的首則才拉開（LINE 的節奏）；對話寬度桌面版預設佔版面 2/3、手機版 75%，設定可勾選「全版面」改成滿版（影片／語音另有 30rem 絕對上限，加寬只給文字）；底部仿 LINE 輸入列但唯讀化（圖示灰化不可點、中央膠囊顯示同步狀態）
-- **名稱與頭貼的就地更新**：後端尚未快取到的成員，訊息列先顯示 UserId ＋代號圖示，每則訊息帶 `profileResolved` 旗標告訴前端「目前模式下名稱與頭貼是否都已是最終值」（匿名模式看代號是否已指派、別名模式看有無別名、`Original` 模式還要等圖檔下載完成）。畫面上還有未解析的成員時，前端每 30 秒對 `api/groups/{groupId}/members/resolved` 查一次，回來後就地改名稱文字、補建頭貼節點——不重抓訊息、不重繪視窗、捲動位置不動；全部解析完即停止，同一成員最多試 10 輪（5 分鐘）就放棄。聊天標頭的群組名稱／頭貼／成員數跟著十秒的側欄刷新更新
+- **名稱與頭貼的就地更新**：後端尚未快取到的成員，訊息列先顯示 UserId ＋代號圖示，每則訊息帶 `profileResolved` 旗標告訴前端「目前模式下名稱與頭貼是否都已是最終值」（匿名模式看代號是否已指派、別名模式看有無別名、`Original` 模式還要等圖檔下載完成）。畫面上還有未解析的對象時，解析輪詢掛在 3 秒的訊息輪詢尾巴上（不另開計時器）：前 5 輪每次都查，之後每 10 輪查一次（30 秒），全部解析完即歸零、換群組重新從最密的節奏開始。成員走 `api/groups/{groupId}/members/resolved`，回來後就地改名稱文字、補建頭貼節點——不重抓訊息、不重繪視窗、捲動位置不動；同一成員最多試 10 輪就放棄。**目前開著的群組本身**名稱／頭貼未定案時（`GroupDto.profileResolved` 為 false）走同一節奏查 `GET api/groups/{groupId}` 這支單筆端點，不必為了一個群組整份側欄重取；解析完成的那一刻順手刷新一次側欄讓那一列跟上，同樣最多試 10 輪。聊天標頭在此之外也跟著十秒的側欄刷新更新
 - **頭貼**：成員頭貼只在 `Original` 模式顯示，走自家 API（`api/groups/.../members/.../avatar`），前端不直連 LINE CDN（載入失敗仍 fallback 代號圖示）；其他模式一律顯示伺服器指派的動植物代號圖示（emoji 渲染，前端 `ICON_EMOJI` 對照表需與後端 `AvatarIconCatalog` 的 IconKey 同步維護）。**群組照片不受名稱顯示模式限制，四種模式都顯示**——它是群組的識別，不是個人資料
 - **字級**：設定「字體大小」數值輸入（px）＝聊天頁「中」檔泡泡文字的實際大小，小／大依比例（.87×／1.13×）跟著調整；聊天頁全部文字（不含頭貼/圖示）與設定 modal 本身的文字都吃同一份 `--font-base-px`（localStorage key `chat-font-base-px`，設在 `document.documentElement` 上、透過 inline style 覆寫、不寫死在樣式表裡，才不會被 CSS cascade 蓋掉）。設定 modal 跟聊天頁是同一個頁面，調字級時背後的聊天畫面會即時跟著變。範圍 8–28px、預設 20px；上下限與 localStorage 鍵只在 `chat.js` 的 `window.messageServiceFont` 定義一份，輸入框的 `min`/`max` 由 JS 依它填上。訊息頭貼與訊息列頂端留白跟著字級等比縮放，側欄群組頭貼、標頭頭貼、貼圖與圖片佔位固定不縮。設定 modal 本身另有 12px 下限，聊天頁不受此限
 - 預設載入 3 天內對話，「載入更早 7 天」膠囊以最舊訊息 Id 當游標往前翻頁，沒有更早歷史時自動 disable。兩個「按了會沒反應」的空窗情況都有處理：畫面上一則訊息都沒有（沒有游標可用）時改成放大天數視窗重繪；群組沉寂比一個視窗還久時由 API 把視窗錨定到下一則更早訊息，保證每次點擊都會前進。膠囊（可按的「載入更早」與告知用的「沒有更早的訊息」皆同）只在捲到接近最頂部（40px 內）時才顯示
@@ -184,8 +185,9 @@ dotnet user-secrets set "Line:ChannelAccessToken" "<你的 access token>"
 
 | 端點 | 用途 |
 |---|---|
-| `POST /api/groups/list` | 群組清單（僅列出有訊息的群組，名稱取自快取，無快取則顯示 GroupId；含最後訊息預覽〔已套遮蔽〕、最後訊息時間、成員數〔取自 `Groups.MemberCount`，未取得時回退為已快取的發言成員數〕、最後訊息 Id，依最後活動倒序）。body `{"read":{"群組Id":最後已讀Id}}`（可省略）帶各群組的已讀基準，回應附每群組未讀數（SQL 端計數並截斷在 100，前端顯示 99+；沒帶基準的群組未讀數為 0）。**基準走 POST body 而不是查詢字串**：長度隨群組數線性成長且沒有上界，`maxQueryString` 只是把門檻推遠、擋不住（換 nginx 等前置代理更是另一套限制）。缺 body 或 `read` 省略＝沒帶基準回 200；`read` 的值型別不對由模型繫結回 400 |
+| `POST /api/groups/list` | 群組清單（僅列出有訊息的群組，名稱取自快取，無快取則顯示 GroupId；含最後訊息預覽〔已套遮蔽〕、最後訊息時間、成員數〔取自 `Groups.MemberCount`，未取得時回退為已快取的發言成員數〕、最後訊息 Id、`profileResolved`〔名稱有值且頭貼已定案——沒有頭貼網址、已有圖、或該網址試過拿不到三者之一〕，依最後活動倒序）。body `{"read":{"群組Id":最後已讀Id}}`（可省略）帶各群組的已讀基準，回應附每群組未讀數（SQL 端計數並截斷在 100，前端顯示 99+；沒帶基準的群組未讀數為 0）。**基準走 POST body 而不是查詢字串**：長度隨群組數線性成長且沒有上界，`maxQueryString` 只是把門檻推遠、擋不住（換 nginx 等前置代理更是另一套限制）。缺 body 或 `read` 省略＝沒帶基準回 200；`read` 的值型別不對由模型繫結回 400 |
 | `GET /api/groups` | 同上但不帶已讀基準（未讀數一律 0） |
+| `GET /api/groups/{groupId}` | 單一群組，供前端在名稱／頭貼尚未定案時追查，不必整份重取。未讀固定 0、預覽固定 null，其餘欄位與清單一致（含成員數的同一套回退規則）；群組不存在回 404，已有列但還沒有任何訊息回 200 |
 | `GET /api/groups/{groupId}/messages?days=` / `?beforeId=&days=` / `?afterId=` / `?aroundId=&days=` | 初載 / 往前加載 / 輪詢新訊息 / 以指定訊息為錨點開前後視窗（搜尋結果跳轉用），回應已套用遮蔽；單次視窗最多回 500 筆並附 `Truncated` 旗標，避免單一沉寂期特長的群組一次撈出過量資料 |
 | `GET /api/groups/{groupId}/members/resolved?ids=` | 就地補齊訊息列的成員名稱與頭貼。`ids` 逗號分隔、上限 200 個（超過或空值回 400），回 `[{userId, displayName, pictureUrl, avatarIcon, profileResolved}]`；解析規則與訊息 DTO 共用同一段邏輯，匿名模式回代號不洩真名，且只對確實在群組裡的成員指派代號（`ids` 是外部輸入，不能拿它建立永久代號列） |
 | `DELETE /api/groups/{groupId}/messages` | 刪除該群組的全部歷史訊息（附檔靠 CASCADE 一併刪除）。群組列、名稱／頭貼快取、成員、匿名代號、遮蔽與高亮規則都保留；訊息指標重算後（全刪光即為 null）群組不再出現在清單，直到有新訊息。回 200 帶刪除的訊息筆數（DTO 其餘欄位固定 0），群組不存在回 404 |
