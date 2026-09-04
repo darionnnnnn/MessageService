@@ -54,9 +54,9 @@ public class ProfileRefreshServiceTests : IDisposable
         _connection.Dispose();
     }
 
-    private ProfileRefreshService CreateService(ProfileCacheOptions? options = null) =>
+    private ProfileRefreshService CreateService(ProfileCacheOptions? options = null, FakeProfileRefreshQueue? queue = null) =>
         new(
-            new FakeProfileRefreshQueue(),
+            queue ?? new FakeProfileRefreshQueue(),
             _provider.GetRequiredService<IServiceScopeFactory>(),
             OptionsFactory.Create(options ?? new ProfileCacheOptions { RefreshAfter = TimeSpan.FromDays(7) }),
             IngestOpts(),
@@ -260,9 +260,10 @@ public class ProfileRefreshServiceTests : IDisposable
         Assert.Equal(2, _profileClient.MemberProfileCalls.Count);
     }
 
-    private (ProfileRefreshService Service, FakeProfileStore Store) CreateServiceWithFakeStore(
+    private (ProfileRefreshService Service, FakeProfileStore Store, FakeProfileRefreshQueue Queue) CreateServiceWithFakeStoreAndQueue(
         ProfileCacheOptions? options = null,
-        ProfileStaleness? stalenessToReturn = null)
+        ProfileStaleness? stalenessToReturn = null,
+        FakeProfileRefreshQueue? queue = null)
     {
         var store = new FakeProfileStore();
         if (stalenessToReturn is not null)
@@ -270,19 +271,29 @@ public class ProfileRefreshServiceTests : IDisposable
             store.StalenessToReturn = stalenessToReturn;
         }
 
+        var queueInstance = queue ?? new FakeProfileRefreshQueue();
+
         var services = new ServiceCollection();
         services.AddSingleton<IProfileStore>(store);
         services.AddSingleton<ILineProfileClient>(_profileClient);
         var provider = services.BuildServiceProvider();
 
         var service = new ProfileRefreshService(
-            new FakeProfileRefreshQueue(),
+            queueInstance,
             provider.GetRequiredService<IServiceScopeFactory>(),
             OptionsFactory.Create(options ?? new ProfileCacheOptions { RefreshAfter = TimeSpan.FromDays(7) }),
             IngestOpts(),
             _time,
             NullLogger<ProfileRefreshService>.Instance);
 
+        return (service, store, queueInstance);
+    }
+
+    private (ProfileRefreshService Service, FakeProfileStore Store) CreateServiceWithFakeStore(
+        ProfileCacheOptions? options = null,
+        ProfileStaleness? stalenessToReturn = null)
+    {
+        var (service, store, _) = CreateServiceWithFakeStoreAndQueue(options, stalenessToReturn);
         return (service, store);
     }
 
@@ -362,30 +373,42 @@ public class ProfileRefreshServiceTests : IDisposable
     public async Task ProcessAsync_GroupPictureDownloadFails_UpsertsNameAndEntersFailureCooldown()
     {
         _profileClient.OnGetGroupSummary = groupId => new GroupSummary(groupId, "GroupName", "https://example.com/pic.jpg");
-        _profileClient.OnDownloadPicture = (_, _, _) => ProfilePictureFetch.Transient;
+        var downloadCalls = 0;
+        _profileClient.OnDownloadPicture = (_, _, _) =>
+        {
+            downloadCalls++;
+            return ProfilePictureFetch.Transient;
+        };
+        var queue = new FakeProfileRefreshQueue();
         var service = CreateService(new ProfileCacheOptions
         {
             RefreshAfter = TimeSpan.FromDays(7),
             FailureRetryAfter = TimeSpan.FromMilliseconds(50)
-        });
+        }, queue);
 
+        // 1. 名稱階段先執行：名稱成功寫入入庫，並入列圖檔階段
         await service.ProcessAsync(new ProfileRefreshTask("G1", null), CancellationToken.None);
 
-        // 1. 名稱仍然有 upsert 入庫
         var group = await GetGroupAsync("G1");
         Assert.NotNull(group);
         Assert.Equal("GroupName", group!.GroupName);
         Assert.Equal("https://example.com/pic.jpg", group.PictureUrl);
         Assert.Null(group.PictureFetchedUrl);
 
-        // 2. 處於失敗冷卻內（50ms），未過期時跳過
-        await service.ProcessAsync(new ProfileRefreshTask("G1", null), CancellationToken.None);
-        Assert.Single(_profileClient.GroupSummaryCalls);
+        var picTask = Assert.Single(queue.Enqueued);
+        Assert.Equal(ProfileRefreshPhase.Picture, picTask.Phase);
 
-        // 3. 失敗冷卻過期後重試（如果是成功抑制 5 分鐘則此時仍會被跳過）
+        // 2. 執行圖檔階段：圖檔下載暫時性失敗，處於失敗冷卻內（50ms），未過期時跳過
+        await service.ProcessAsync(picTask, CancellationToken.None);
+        Assert.Equal(1, downloadCalls);
+
+        await service.ProcessAsync(picTask, CancellationToken.None);
+        Assert.Equal(1, downloadCalls);
+
+        // 3. 失敗冷卻過期後重試
         _time.Advance(TimeSpan.FromMilliseconds(51));
-        await service.ProcessAsync(new ProfileRefreshTask("G1", null), CancellationToken.None);
-        Assert.Equal(2, _profileClient.GroupSummaryCalls.Count);
+        await service.ProcessAsync(picTask, CancellationToken.None);
+        Assert.Equal(2, downloadCalls);
     }
 
     [Fact]
@@ -399,30 +422,42 @@ public class ProfileRefreshServiceTests : IDisposable
         }
 
         _profileClient.OnGetGroupMemberProfile = (_, userId) => new MemberProfile(userId, "UserName", "https://example.com/pic.jpg");
-        _profileClient.OnDownloadPicture = (_, _, _) => ProfilePictureFetch.Transient;
+        var downloadCalls = 0;
+        _profileClient.OnDownloadPicture = (_, _, _) =>
+        {
+            downloadCalls++;
+            return ProfilePictureFetch.Transient;
+        };
+        var queue = new FakeProfileRefreshQueue();
         var service = CreateService(new ProfileCacheOptions
         {
             RefreshAfter = TimeSpan.FromDays(7),
             FailureRetryAfter = TimeSpan.FromMilliseconds(50)
-        });
+        }, queue);
 
+        // 1. 名稱階段先執行：名稱成功寫入入庫，並入列圖檔階段
         await service.ProcessAsync(new ProfileRefreshTask("G1", "U1"), CancellationToken.None);
 
-        // 1. 名稱仍然有 upsert 入庫
         var member = await GetMemberAsync("G1", "U1");
         Assert.NotNull(member);
         Assert.Equal("UserName", member!.DisplayName);
         Assert.Equal("https://example.com/pic.jpg", member.PictureUrl);
         Assert.Null(member.PictureFetchedUrl);
 
-        // 2. 處於失敗冷卻內（50ms），未過期時跳過
-        await service.ProcessAsync(new ProfileRefreshTask("G1", "U1"), CancellationToken.None);
-        Assert.Single(_profileClient.MemberProfileCalls);
+        var picTask = Assert.Single(queue.Enqueued);
+        Assert.Equal(ProfileRefreshPhase.Picture, picTask.Phase);
 
-        // 3. 失敗冷卻過期後重試（如果是成功抑制 5 分鐘則此時仍會被跳過）
+        // 2. 執行圖檔階段：圖檔下載暫時性失敗，處於失敗冷卻內（50ms），未過期時跳過
+        await service.ProcessAsync(picTask, CancellationToken.None);
+        Assert.Equal(1, downloadCalls);
+
+        await service.ProcessAsync(picTask, CancellationToken.None);
+        Assert.Equal(1, downloadCalls);
+
+        // 3. 失敗冷卻過期後重試
         _time.Advance(TimeSpan.FromMilliseconds(51));
-        await service.ProcessAsync(new ProfileRefreshTask("G1", "U1"), CancellationToken.None);
-        Assert.Equal(2, _profileClient.MemberProfileCalls.Count);
+        await service.ProcessAsync(picTask, CancellationToken.None);
+        Assert.Equal(2, downloadCalls);
     }
 
     private sealed class CapturingLogger : ILogger<ProfileRefreshService>
@@ -742,5 +777,189 @@ public class ProfileRefreshServiceTests : IDisposable
         await service.ProcessAsync(new ProfileRefreshTask("G1", "U1"), CancellationToken.None);
         Assert.Single(_profileClient.GroupSummaryCalls);
         Assert.Single(_profileClient.MemberProfileCalls);
+    }
+
+    [Fact]
+    public async Task ProcessAsync_NamePhase_UpsertsNameWithoutPictureOrMemberCount()
+    {
+        // 1. 名稱階段成功後，UpsertGroupAsync 收到的 GroupSummary 的 PictureBytes 為 null 且 MemberCount 為 null
+        var (service, store, _) = CreateServiceWithFakeStoreAndQueue(
+            stalenessToReturn: new ProfileStaleness(true, false, GroupNameStale: true));
+
+        _profileClient.OnGetGroupSummary = id => new GroupSummary(id, "Group Alpha", "https://example.com/pic.jpg");
+
+        await service.ProcessAsync(new ProfileRefreshTask("G1", null, ProfileRefreshPhase.Name), CancellationToken.None);
+
+        var (_, summary) = Assert.Single(store.UpsertedGroups);
+        Assert.Equal("Group Alpha", summary.GroupName);
+        Assert.Equal("https://example.com/pic.jpg", summary.PictureUrl);
+        Assert.Null(summary.PictureBytes);
+        Assert.Null(summary.MemberCount);
+    }
+
+    [Fact]
+    public async Task ProcessAsync_NamePhaseSuccess_EnqueuesPictureTaskWithHint()
+    {
+        // 2. 名稱階段成功後，佇列確實收到一筆 Phase = Picture 的任務，且 PictureUrlHint 等於名稱 API 回傳的 PictureUrl
+        var queue = new FakeProfileRefreshQueue();
+        var (service, _, _) = CreateServiceWithFakeStoreAndQueue(
+            stalenessToReturn: new ProfileStaleness(true, false, GroupNameStale: true),
+            queue: queue);
+
+        _profileClient.OnGetGroupSummary = id => new GroupSummary(id, "Group Alpha", "https://example.com/new_pic.jpg");
+
+        await service.ProcessAsync(new ProfileRefreshTask("G1", null, ProfileRefreshPhase.Name), CancellationToken.None);
+
+        var enqueued = Assert.Single(queue.Enqueued);
+        Assert.Equal("G1", enqueued.GroupId);
+        Assert.Null(enqueued.UserId);
+        Assert.Equal(ProfileRefreshPhase.Picture, enqueued.Phase);
+        Assert.Equal("https://example.com/new_pic.jpg", enqueued.PictureUrlHint);
+    }
+
+    [Fact]
+    public async Task ProcessAsync_NameFreshPictureStale_SkipsSummaryApiAndEnqueuesPictureTask()
+    {
+        // 3. 名稱不過期但圖檔過期時，完全沒有呼叫 GetGroupSummaryAsync，且入列了 Phase = Picture 的任務，PictureUrlHint 取自 staleness
+        var queue = new FakeProfileRefreshQueue();
+        var (service, _, _) = CreateServiceWithFakeStoreAndQueue(
+            stalenessToReturn: new ProfileStaleness(
+                GroupStale: true,
+                MemberStale: false,
+                GroupNameStale: false,
+                GroupPictureStale: true,
+                GroupPictureUrl: "https://example.com/stale_pic.jpg"),
+            queue: queue);
+
+        await service.ProcessAsync(new ProfileRefreshTask("G1", null, ProfileRefreshPhase.Name), CancellationToken.None);
+
+        Assert.Empty(_profileClient.GroupSummaryCalls);
+        var enqueued = Assert.Single(queue.Enqueued);
+        Assert.Equal("G1", enqueued.GroupId);
+        Assert.Null(enqueued.UserId);
+        Assert.Equal(ProfileRefreshPhase.Picture, enqueued.Phase);
+        Assert.Equal("https://example.com/stale_pic.jpg", enqueued.PictureUrlHint);
+    }
+
+    [Fact]
+    public async Task ProcessAsync_BothFresh_CallsNoLineApiAndEnqueuesNothing()
+    {
+        // 4. 名稱與圖檔都不過期時，不呼叫任何 LINE API、不入列任何任務
+        var queue = new FakeProfileRefreshQueue();
+        var (service, _, _) = CreateServiceWithFakeStoreAndQueue(
+            stalenessToReturn: new ProfileStaleness(
+                GroupStale: false,
+                MemberStale: false,
+                GroupNameStale: false,
+                GroupPictureStale: false),
+            queue: queue);
+
+        await service.ProcessAsync(new ProfileRefreshTask("G1", null, ProfileRefreshPhase.Name), CancellationToken.None);
+
+        Assert.Empty(_profileClient.GroupSummaryCalls);
+        Assert.Empty(_profileClient.MemberProfileCalls);
+        Assert.Empty(queue.Enqueued);
+    }
+
+    [Fact]
+    public async Task ProcessAsync_NameApiFails_DoesNotEnqueuePictureTask()
+    {
+        // 5. 名稱 API 失敗時不入列圖檔階段任務
+        var queue = new FakeProfileRefreshQueue();
+        var (service, _, _) = CreateServiceWithFakeStoreAndQueue(
+            stalenessToReturn: new ProfileStaleness(true, false, GroupNameStale: true),
+            queue: queue);
+
+        _profileClient.OnGetGroupSummary = _ => null;
+
+        await service.ProcessAsync(new ProfileRefreshTask("G1", null, ProfileRefreshPhase.Name), CancellationToken.None);
+
+        Assert.Single(_profileClient.GroupSummaryCalls);
+        Assert.Empty(queue.Enqueued);
+    }
+
+    [Fact]
+    public async Task ProcessAsync_PicturePhaseGroup_DownloadsPictureAndGetsMemberCount()
+    {
+        // 6. 圖檔階段：呼叫 DownloadPictureAsync 與 GetGroupMemberCountAsync，UpsertGroupAsync 收到的 GroupSummary 的 GroupName 為 null、圖檔位元組與 MemberCount 有值
+        var (service, store, _) = CreateServiceWithFakeStoreAndQueue(
+            stalenessToReturn: new ProfileStaleness(false, false, GroupPictureUrl: "https://example.com/pic.jpg"));
+
+        var downloadedUrl = (string?)null;
+        _profileClient.OnDownloadPicture = (url, _, _) =>
+        {
+            downloadedUrl = url;
+            return ProfilePictureFetch.Downloaded([1, 2, 3], "image/jpeg");
+        };
+        _profileClient.OnGetGroupMemberCount = _ => 42;
+
+        var task = new ProfileRefreshTask("G1", null, ProfileRefreshPhase.Picture, "https://example.com/pic.jpg");
+        await service.ProcessAsync(task, CancellationToken.None);
+
+        Assert.Equal("https://example.com/pic.jpg", downloadedUrl);
+        var (_, summary) = Assert.Single(store.UpsertedGroups);
+        Assert.Null(summary.GroupName);
+        Assert.Equal("https://example.com/pic.jpg", summary.PictureUrl);
+        Assert.Equal(new byte[] { 1, 2, 3 }, summary.PictureBytes);
+        Assert.Equal(42, summary.MemberCount);
+    }
+
+    [Fact]
+    public async Task ProcessAsync_PicturePhaseMember_EmptyPictureUrl_SkipsDownloadAndUpsert()
+    {
+        // 7. 圖檔階段（成員）：PictureUrlHint 與 staleness 的網址都為空時，不呼叫 DownloadPictureAsync、不呼叫 upsert
+        var (service, store, _) = CreateServiceWithFakeStoreAndQueue(
+            stalenessToReturn: new ProfileStaleness(false, false, MemberPictureUrl: null));
+
+        var downloadCalled = false;
+        _profileClient.OnDownloadPicture = (_, _, _) =>
+        {
+            downloadCalled = true;
+            return ProfilePictureFetch.NotAttempted;
+        };
+
+        var task = new ProfileRefreshTask("G1", "U1", ProfileRefreshPhase.Picture, PictureUrlHint: null);
+        await service.ProcessAsync(task, CancellationToken.None);
+
+        Assert.False(downloadCalled);
+        Assert.Empty(store.UpsertedMembers);
+    }
+
+    [Fact]
+    public async Task ProcessAsync_SuppressionKeys_DoNotInterfereBetweenPhases()
+    {
+        // 8. 抑制鍵不互相干擾：名稱階段成功（名稱鍵被抑制 5 分鐘）之後，緊接著送進來的 Phase = Picture 任務仍然會被處理（不被名稱鍵的抑制擋掉）
+        var queue = new FakeProfileRefreshQueue();
+        var (service, store, _) = CreateServiceWithFakeStoreAndQueue(
+            stalenessToReturn: new ProfileStaleness(
+                GroupStale: true,
+                MemberStale: false,
+                GroupNameStale: true,
+                GroupPictureStale: true,
+                GroupPictureUrl: "https://example.com/pic.jpg"),
+            queue: queue);
+
+        _profileClient.OnGetGroupSummary = id => new GroupSummary(id, "Group Alpha", "https://example.com/pic.jpg");
+        var downloadCalled = false;
+        _profileClient.OnDownloadPicture = (_, _, _) =>
+        {
+            downloadCalled = true;
+            return ProfilePictureFetch.Downloaded([1, 2, 3], "image/jpeg");
+        };
+
+        // 1. 執行名稱階段：成功後名稱鍵被抑制 5 分鐘
+        await service.ProcessAsync(new ProfileRefreshTask("G1", null, ProfileRefreshPhase.Name), CancellationToken.None);
+        Assert.Single(_profileClient.GroupSummaryCalls);
+        Assert.Single(store.UpsertedGroups);
+
+        // 再次送名稱階段任務：應被抑制跳過，不打 API、不 upsert
+        await service.ProcessAsync(new ProfileRefreshTask("G1", null, ProfileRefreshPhase.Name), CancellationToken.None);
+        Assert.Single(_profileClient.GroupSummaryCalls);
+        Assert.Single(store.UpsertedGroups);
+
+        // 2. 緊接著送進來的 Phase = Picture 任務仍然會被處理（不被名稱鍵抑制擋掉）
+        await service.ProcessAsync(new ProfileRefreshTask("G1", null, ProfileRefreshPhase.Picture, "https://example.com/pic.jpg"), CancellationToken.None);
+        Assert.True(downloadCalled);
+        Assert.Equal(2, store.UpsertedGroups.Count);
     }
 }

@@ -79,8 +79,22 @@ public class ProfileRefreshService(
 
     public async Task ProcessAsync(ProfileRefreshTask task, CancellationToken cancellationToken)
     {
-        var groupSuppressed = IsSuppressed(task.GroupId);
-        var memberSuppressed = task.UserId is null || IsSuppressed(MemberKey(task.GroupId, task.UserId));
+        if (task.Phase == ProfileRefreshPhase.Name)
+        {
+            await ProcessNamePhaseAsync(task, cancellationToken);
+        }
+        else
+        {
+            await ProcessPicturePhaseAsync(task, cancellationToken);
+        }
+    }
+
+    private async Task ProcessNamePhaseAsync(ProfileRefreshTask task, CancellationToken cancellationToken)
+    {
+        var groupKey = SuppressKey(task.GroupId, null, ProfileRefreshPhase.Name);
+        var groupSuppressed = IsSuppressed(groupKey);
+        var memberKey = task.UserId is not null ? SuppressKey(task.GroupId, task.UserId, ProfileRefreshPhase.Name) : null;
+        var memberSuppressed = memberKey is null || IsSuppressed(memberKey);
 
         // 若 group 與 member 皆在抑制窗口內，直接短路返回，完全不建 scope 也省掉 staleness 查詢（尤其是 Edge 模式下的 HTTP round-trip）
         if (groupSuppressed && memberSuppressed)
@@ -108,10 +122,10 @@ public class ProfileRefreshService(
         }
         catch (Exception ex)
         {
-            RecordInternalFailure(task.GroupId);
-            if (task.UserId is not null)
+            RecordInternalFailure(groupKey);
+            if (memberKey is not null)
             {
-                RecordInternalFailure(MemberKey(task.GroupId, task.UserId));
+                RecordInternalFailure(memberKey);
             }
 
             logger.LogWarning(ex,
@@ -123,27 +137,87 @@ public class ProfileRefreshService(
 
         if (!groupSuppressed)
         {
-            if (staleness.GroupStale)
+            if (staleness.EffectiveGroupNameStale)
             {
-                await RefreshGroupAsync(profileStore, profileClient, task.GroupId, staleness.GroupPictureFetchedUrl, staleness.HasGroupPicture, targetHost, cancellationToken);
+                await RefreshGroupNameAsync(profileStore, profileClient, task.GroupId, targetHost, cancellationToken);
+            }
+            else if (staleness.EffectiveGroupPictureStale)
+            {
+                // 不打名稱 API，直接入列 Phase = Picture 的任務，PictureUrlHint 帶 staleness.GroupPictureUrl；名稱鍵抑制 5 分鐘。
+                queue.Enqueue(new ProfileRefreshTask(task.GroupId, null, ProfileRefreshPhase.Picture, staleness.GroupPictureUrl));
+                Suppress(groupKey, timeProvider.GetUtcNow() + SuppressWindow);
             }
             else
             {
-                Suppress(task.GroupId, timeProvider.GetUtcNow() + SuppressWindow);
+                // 兩者皆 false → 名稱鍵與圖檔鍵都抑制 5 分鐘。
+                var suppressUntil = timeProvider.GetUtcNow() + SuppressWindow;
+                Suppress(groupKey, suppressUntil);
+                Suppress(SuppressKey(task.GroupId, null, ProfileRefreshPhase.Picture), suppressUntil);
             }
         }
 
-        if (task.UserId is not null && !memberSuppressed)
+        if (memberKey is not null && !memberSuppressed)
         {
-            var memberKey = MemberKey(task.GroupId, task.UserId);
-            if (staleness.MemberStale)
+            var memberPicKey = SuppressKey(task.GroupId, task.UserId!, ProfileRefreshPhase.Picture);
+            if (staleness.EffectiveMemberNameStale)
             {
-                await RefreshMemberAsync(profileStore, profileClient, task.GroupId, task.UserId, staleness.MemberPictureFetchedUrl, staleness.HasMemberPicture, targetHost, cancellationToken);
+                await RefreshMemberNameAsync(profileStore, profileClient, task.GroupId, task.UserId!, staleness, targetHost, cancellationToken);
+            }
+            else if (staleness.EffectiveMemberPictureStale)
+            {
+                // 不打名稱 API，直接入列 Phase = Picture 的任務，PictureUrlHint 帶 staleness.MemberPictureUrl；名稱鍵抑制 5 分鐘。
+                queue.Enqueue(new ProfileRefreshTask(task.GroupId, task.UserId, ProfileRefreshPhase.Picture, staleness.MemberPictureUrl));
+                Suppress(memberKey, timeProvider.GetUtcNow() + SuppressWindow);
             }
             else
             {
-                Suppress(memberKey, timeProvider.GetUtcNow() + SuppressWindow);
+                // 兩者皆 false → 名稱鍵與圖檔鍵都抑制 5 分鐘。
+                var suppressUntil = timeProvider.GetUtcNow() + SuppressWindow;
+                Suppress(memberKey, suppressUntil);
+                Suppress(memberPicKey, suppressUntil);
             }
+        }
+    }
+
+    private async Task ProcessPicturePhaseAsync(ProfileRefreshTask task, CancellationToken cancellationToken)
+    {
+        var picKey = SuppressKey(task.GroupId, task.UserId, ProfileRefreshPhase.Picture);
+        if (IsSuppressed(picKey))
+        {
+            return;
+        }
+
+        using var scope = scopeFactory.CreateScope();
+        var profileStore = scope.ServiceProvider.GetRequiredService<IProfileStore>();
+        var profileClient = scope.ServiceProvider.GetRequiredService<ILineProfileClient>();
+        var cutoff = timeProvider.GetUtcNow() - _options.RefreshAfter;
+
+        ProfileStaleness staleness;
+        try
+        {
+            staleness = await profileStore.GetStalenessAsync(task.GroupId, task.UserId, cutoff, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            RecordInternalFailure(picKey);
+            logger.LogWarning(ex,
+                "查詢名稱／頭貼快取狀態失敗 (group {GroupId}, user {UserId})，目標 {Target}; backing off: {FailureReason}",
+                task.GroupId, task.UserId, _internalTarget,
+                OutboundFailureClassifier.Classify(ex, _internalHost));
+            return;
+        }
+
+        if (task.UserId is null)
+        {
+            await RefreshGroupPictureAsync(profileStore, profileClient, task.GroupId, task.PictureUrlHint, staleness, picKey, cancellationToken);
+        }
+        else
+        {
+            await RefreshMemberPictureAsync(profileStore, profileClient, task.GroupId, task.UserId, task.PictureUrlHint, staleness, picKey, cancellationToken);
         }
     }
 
@@ -178,16 +252,33 @@ public class ProfileRefreshService(
         }
     }
 
-    private static string MemberKey(string groupId, string userId) => $"{groupId}:{userId}";
+    private static string SuppressKey(string groupId, string? userId, ProfileRefreshPhase phase) =>
+        userId is null
+            ? $"{groupId}:group:{(phase == ProfileRefreshPhase.Name ? "name" : "pic")}"
+            : $"{groupId}:{userId}:member:{(phase == ProfileRefreshPhase.Name ? "name" : "pic")}";
+
+    private void ApplyPostUpsertSuppression(string key, bool transientFailure)
+    {
+        // 永久不可得的圖不進冷卻：staleness 已經把它記成「試過了」，不會再被判為缺圖
+        if (transientFailure)
+        {
+            RecordFailure(key);
+        }
+        else
+        {
+            Suppress(key, timeProvider.GetUtcNow() + SuppressWindow);
+        }
+    }
 
     // 例外也要記冷卻，不能只記「回 null」那條路。LineProfileClient 只有 HTTP 404 會回 null，
     // 其餘（429 rate limit、5xx、連線逾時）一律拋例外——而那些正是負向快取想擋的「暫時性故障」。
     // 例外若直接穿過 RecordFailure，冷卻條目根本不會寫進去，下一則訊息進來又立刻重打一次
     // LINE API：429 的情況等於用訊息速率持續加壓，把限流拖得更久。原本實際被保護到的只剩
     // 「bot 被踢出群組／使用者退群」這個 404 情境，跟這個功能的初衷正好相反。
-    private async Task RefreshGroupAsync(
-        IProfileStore profileStore, ILineProfileClient profileClient, string groupId, string? knownPictureUrl, bool hasPicture, string? targetHost, CancellationToken cancellationToken)
+    private async Task RefreshGroupNameAsync(
+        IProfileStore profileStore, ILineProfileClient profileClient, string groupId, string? targetHost, CancellationToken cancellationToken)
     {
+        var nameKey = SuppressKey(groupId, null, ProfileRefreshPhase.Name);
         GroupSummary? summary;
         try
         {
@@ -199,7 +290,7 @@ public class ProfileRefreshService(
         }
         catch (Exception ex)
         {
-            RecordFailure(groupId);
+            RecordFailure(nameKey);
             logger.LogWarning(ex, "Group summary lookup failed for group {GroupId}; backing off: {FailureReason}",
                 groupId, OutboundFailureClassifier.Classify(ex, targetHost));
             return;
@@ -208,25 +299,16 @@ public class ProfileRefreshService(
         if (summary is null)
         {
             logger.LogWarning("Group summary unavailable for group {GroupId}", groupId);
-            RecordFailure(groupId);
+            RecordFailure(nameKey);
             return;
         }
 
-        var pictureFetch = await profileClient.DownloadPictureAsync(summary.PictureUrl, knownPictureUrl, hasPicture, cancellationToken);
-        var memberCount = await profileClient.GetGroupMemberCountAsync(groupId, cancellationToken);
-
-        summary = summary with
-        {
-            PictureBytes = pictureFetch.Bytes,
-            PictureContentType = pictureFetch.ContentType,
-            PictureDownloadFailed = pictureFetch.TransientFailure,
-            PicturePermanentlyUnavailable = pictureFetch.PermanentlyUnavailable,
-            MemberCount = memberCount
-        };
+        // 圖檔欄位一律不帶，成員數也不帶
+        var nameOnlySummary = new GroupSummary(groupId, summary.GroupName, summary.PictureUrl);
 
         try
         {
-            await profileStore.UpsertGroupAsync(groupId, summary, cancellationToken);
+            await profileStore.UpsertGroupAsync(groupId, nameOnlySummary, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -234,26 +316,28 @@ public class ProfileRefreshService(
         }
         catch (Exception ex)
         {
-            RecordFailure(groupId);
+            RecordFailure(nameKey);
             logger.LogWarning(ex, "Upserting group profile failed for group {GroupId}; backing off: {FailureReason}",
                 groupId, OutboundFailureClassifier.Classify(ex, _internalHost));
             return;
         }
 
-        // 永久不可得的圖不進冷卻：staleness 已經把它記成「試過了」，不會再被判為缺圖
-        if (summary.PictureDownloadFailed)
-        {
-            RecordFailure(groupId);
-        }
-        else
-        {
-            Suppress(groupId, timeProvider.GetUtcNow() + SuppressWindow);
-        }
+        Suppress(nameKey, timeProvider.GetUtcNow() + SuppressWindow);
+
+        // 群組即使沒有 PictureUrl 也要入列圖檔階段——成員數是在圖檔階段抓的。
+        queue.Enqueue(new ProfileRefreshTask(groupId, null, ProfileRefreshPhase.Picture, summary.PictureUrl));
     }
 
-    private async Task RefreshMemberAsync(
-        IProfileStore profileStore, ILineProfileClient profileClient, string groupId, string userId, string? knownPictureUrl, bool hasPicture, string? targetHost, CancellationToken cancellationToken)
+    private async Task RefreshMemberNameAsync(
+        IProfileStore profileStore,
+        ILineProfileClient profileClient,
+        string groupId,
+        string userId,
+        ProfileStaleness staleness,
+        string? targetHost,
+        CancellationToken cancellationToken)
     {
+        var nameKey = SuppressKey(groupId, userId, ProfileRefreshPhase.Name);
         MemberProfile? profile;
         try
         {
@@ -265,7 +349,7 @@ public class ProfileRefreshService(
         }
         catch (Exception ex)
         {
-            RecordFailure(MemberKey(groupId, userId));
+            RecordFailure(nameKey);
             logger.LogWarning(ex, "Member profile lookup failed for group {GroupId} user {UserId}; backing off: {FailureReason}",
                 groupId, userId, OutboundFailureClassifier.Classify(ex, targetHost));
             return;
@@ -274,18 +358,119 @@ public class ProfileRefreshService(
         if (profile is null)
         {
             logger.LogWarning("Member profile unavailable for group {GroupId} user {UserId}", groupId, userId);
-            RecordFailure(MemberKey(groupId, userId));
+            RecordFailure(nameKey);
             return;
         }
 
-        var pictureFetch = await profileClient.DownloadPictureAsync(profile.PictureUrl, knownPictureUrl, hasPicture, cancellationToken);
-        profile = profile with
+        // 圖檔欄位一律不帶
+        var nameOnlyProfile = new MemberProfile(userId, profile.DisplayName, profile.PictureUrl);
+
+        try
         {
-            PictureBytes = pictureFetch.Bytes,
-            PictureContentType = pictureFetch.ContentType,
-            PictureDownloadFailed = pictureFetch.TransientFailure,
-            PicturePermanentlyUnavailable = pictureFetch.PermanentlyUnavailable
-        };
+            await profileStore.UpsertMemberAsync(groupId, userId, nameOnlyProfile, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            RecordFailure(nameKey);
+            logger.LogWarning(ex, "Upserting member profile failed for group {GroupId} user {UserId}; backing off: {FailureReason}",
+                groupId, userId, OutboundFailureClassifier.Classify(ex, _internalHost));
+            return;
+        }
+
+        Suppress(nameKey, timeProvider.GetUtcNow() + SuppressWindow);
+
+        // 成員沒有成員數，所以 EffectiveMemberPictureStale 為 false 時不需要入列圖檔階段。
+        // 但若有取得新的 PictureUrl，且頭貼尚未抓取或已過期，則入列圖檔階段；若無圖則圖檔鍵也抑制 5 分鐘。
+        var picKey = SuppressKey(groupId, userId, ProfileRefreshPhase.Picture);
+        if (!string.IsNullOrWhiteSpace(profile.PictureUrl) &&
+            (staleness.EffectiveMemberPictureStale || !staleness.HasMemberPicture || staleness.MemberPictureFetchedUrl != profile.PictureUrl))
+        {
+            queue.Enqueue(new ProfileRefreshTask(groupId, userId, ProfileRefreshPhase.Picture, profile.PictureUrl));
+        }
+        else
+        {
+            Suppress(picKey, timeProvider.GetUtcNow() + SuppressWindow);
+        }
+    }
+
+    private async Task RefreshGroupPictureAsync(
+        IProfileStore profileStore,
+        ILineProfileClient profileClient,
+        string groupId,
+        string? pictureUrlHint,
+        ProfileStaleness staleness,
+        string picKey,
+        CancellationToken cancellationToken)
+    {
+        var pictureUrl = !string.IsNullOrWhiteSpace(pictureUrlHint) ? pictureUrlHint : staleness.GroupPictureUrl;
+
+        var pictureFetch = !string.IsNullOrWhiteSpace(pictureUrl)
+            ? await profileClient.DownloadPictureAsync(pictureUrl, staleness.GroupPictureFetchedUrl, staleness.HasGroupPicture, cancellationToken)
+            : ProfilePictureFetch.NotAttempted;
+
+        var memberCount = await profileClient.GetGroupMemberCountAsync(groupId, cancellationToken);
+
+        var summary = new GroupSummary(
+            GroupId: groupId,
+            GroupName: null,
+            PictureUrl: pictureUrl,
+            PictureBytes: pictureFetch.Bytes,
+            PictureContentType: pictureFetch.ContentType,
+            PictureDownloadFailed: pictureFetch.TransientFailure,
+            PicturePermanentlyUnavailable: pictureFetch.PermanentlyUnavailable,
+            MemberCount: memberCount);
+
+        try
+        {
+            await profileStore.UpsertGroupAsync(groupId, summary, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            RecordFailure(picKey);
+            logger.LogWarning(ex, "Upserting group profile failed for group {GroupId}; backing off: {FailureReason}",
+                groupId, OutboundFailureClassifier.Classify(ex, _internalHost));
+            return;
+        }
+
+        ApplyPostUpsertSuppression(picKey, summary.PictureDownloadFailed);
+    }
+
+    private async Task RefreshMemberPictureAsync(
+        IProfileStore profileStore,
+        ILineProfileClient profileClient,
+        string groupId,
+        string userId,
+        string? pictureUrlHint,
+        ProfileStaleness staleness,
+        string picKey,
+        CancellationToken cancellationToken)
+    {
+        var pictureUrl = !string.IsNullOrWhiteSpace(pictureUrlHint) ? pictureUrlHint : staleness.MemberPictureUrl;
+
+        if (string.IsNullOrWhiteSpace(pictureUrl))
+        {
+            return;
+        }
+
+        var pictureFetch = await profileClient.DownloadPictureAsync(
+            pictureUrl, staleness.MemberPictureFetchedUrl, staleness.HasMemberPicture, cancellationToken);
+
+        var profile = new MemberProfile(
+            UserId: userId,
+            DisplayName: null,
+            PictureUrl: pictureUrl,
+            PictureBytes: pictureFetch.Bytes,
+            PictureContentType: pictureFetch.ContentType,
+            PictureDownloadFailed: pictureFetch.TransientFailure,
+            PicturePermanentlyUnavailable: pictureFetch.PermanentlyUnavailable);
 
         try
         {
@@ -297,19 +482,12 @@ public class ProfileRefreshService(
         }
         catch (Exception ex)
         {
-            RecordFailure(MemberKey(groupId, userId));
+            RecordFailure(picKey);
             logger.LogWarning(ex, "Upserting member profile failed for group {GroupId} user {UserId}; backing off: {FailureReason}",
                 groupId, userId, OutboundFailureClassifier.Classify(ex, _internalHost));
             return;
         }
 
-        if (profile.PictureDownloadFailed)
-        {
-            RecordFailure(MemberKey(groupId, userId));
-        }
-        else
-        {
-            Suppress(MemberKey(groupId, userId), timeProvider.GetUtcNow() + SuppressWindow);
-        }
+        ApplyPostUpsertSuppression(picKey, profile.PictureDownloadFailed);
     }
 }
