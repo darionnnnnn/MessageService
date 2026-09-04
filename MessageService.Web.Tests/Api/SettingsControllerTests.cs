@@ -449,6 +449,76 @@ public class SettingsControllerTests : IDisposable
     }
 
     [Fact]
+    public async Task GetHostHeartbeats_WithProxyInfo_ReturnsProxyReachableAndStartedAt()
+    {
+        var startedAt = new DateTimeOffset(2026, 9, 4, 8, 0, 0, TimeSpan.Zero);
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.HostHeartbeats.Add(new HostHeartbeat
+            {
+                Role = "Edge",
+                MachineName = "edge-host",
+                LastSeenAt = DateTimeOffset.UtcNow,
+                ProxyReachable = true,
+                ProxyProcessStartedAt = startedAt
+            });
+            await Task.CompletedTask;
+        });
+
+        var rows = await _fixture.Client.GetFromJsonAsync<List<HostHeartbeatDto>>("/api/settings/host-heartbeats");
+
+        var row = Assert.Single(rows!);
+        Assert.True(row.ProxyReachable);
+        Assert.Equal(startedAt, row.ProxyProcessStartedAt);
+    }
+
+    [Fact]
+    public async Task GetHostHeartbeats_WithoutProxyInfo_ReturnsNullProxyFields()
+    {
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.HostHeartbeats.Add(new HostHeartbeat
+            {
+                Role = "Core",
+                MachineName = "core-host",
+                LastSeenAt = DateTimeOffset.UtcNow,
+                ProxyReachable = null,
+                ProxyProcessStartedAt = null
+            });
+            await Task.CompletedTask;
+        });
+
+        var rows = await _fixture.Client.GetFromJsonAsync<List<HostHeartbeatDto>>("/api/settings/host-heartbeats");
+
+        var row = Assert.Single(rows!);
+        Assert.Null(row.ProxyReachable);
+        Assert.Null(row.ProxyProcessStartedAt);
+    }
+
+    [Fact]
+    public async Task GetHostHeartbeats_WhenProxyUnreachable_ReturnsFalseAndNullStartedAt()
+    {
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.HostHeartbeats.Add(new HostHeartbeat
+            {
+                Role = "Edge",
+                MachineName = "edge-host",
+                LastSeenAt = DateTimeOffset.UtcNow,
+                ProxyReachable = false,
+                ProxyProcessStartedAt = null
+            });
+            await Task.CompletedTask;
+        });
+
+        var rows = await _fixture.Client.GetFromJsonAsync<List<HostHeartbeatDto>>("/api/settings/host-heartbeats");
+
+        var row = Assert.Single(rows!);
+        Assert.False(row.ProxyReachable);
+        Assert.Null(row.ProxyProcessStartedAt);
+    }
+
+    [Fact]
     public async Task GetHostHeartbeats_MultipleHosts_OrderedByRoleThenMachineName()
     {
         await _fixture.SeedAsync(async dbContext =>

@@ -298,7 +298,8 @@ public class SettingsController(
 
         return Ok(rows.Select(h => new HostHeartbeatDto(
             h.Role, h.MachineName, h.LastSeenAt, ComputeStatus(now - h.LastSeenAt, interval),
-            h.OutboxPending, h.OutboxOldestAgeSeconds, h.EncryptionKeyFingerprint, h.Channel)).ToList());
+            h.OutboxPending, h.OutboxOldestAgeSeconds, h.EncryptionKeyFingerprint, h.Channel,
+            h.ProxyReachable, h.ProxyProcessStartedAt)).ToList());
     }
 
     [HttpGet("message-flow")]

@@ -804,6 +804,27 @@
         return badge;
     }
 
+    function renderHostEdgeProxyBadge(reachable, proxyProcessStartedAt) {
+        // null／undefined 代表這台主機沒有使用 EdgeProxy，不是「查不到資料」
+        if (reachable === null || reachable === undefined) {
+            return document.createTextNode('—');
+        }
+        const badge = document.createElement('span');
+        if (reachable === true) {
+            badge.className = 'badge text-bg-success';
+            badge.textContent = '可達';
+            badge.title = proxyProcessStartedAt
+                ? `EdgeProxy 行程啟動時間：${new Date(proxyProcessStartedAt).toLocaleString('zh-TW')}`
+                : 'EdgeProxy 可達（未取得行程啟動時間）';
+            return badge;
+        }
+        badge.className = 'badge text-bg-danger';
+        badge.textContent = '不可達';
+        badge.title =
+            '連不上 EdgeProxy——請檢查 Edge→proxy 的防火牆，以及 proxy 的 EdgeProxy:AllowedClientIps 是否含這台主機的 IP';
+        return badge;
+    }
+
     function renderHostOutboxCell(pending, oldestAgeSeconds) {
         // null＝這台主機不收 webhook（Core／Viewer），沒有 outbox 可言，不是「查不到資料」
         if (pending === null || pending === undefined) {
@@ -840,6 +861,10 @@
         const channelTd = document.createElement('td');
         channelTd.appendChild(renderHostChannelBadge(row.channel));
         tr.appendChild(channelTd);
+
+        const edgeProxyTd = document.createElement('td');
+        edgeProxyTd.appendChild(renderHostEdgeProxyBadge(row.proxyReachable, row.proxyProcessStartedAt));
+        tr.appendChild(edgeProxyTd);
 
         const outboxTd = document.createElement('td');
         outboxTd.appendChild(renderHostOutboxCell(row.outboxPending, row.outboxOldestAgeSeconds));
