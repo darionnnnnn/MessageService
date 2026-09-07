@@ -12,12 +12,27 @@ public class MaskingRuleSetTests
         return rule;
     }
 
+    private static ViewerRule HideKeywordRule(string keyword, bool applyToAll = true, params string[] groupIds)
+    {
+        var rule = new ViewerRule { Id = 1, Kind = ViewerRuleKind.HideKeyword, Keyword = keyword, ApplyToAllGroups = applyToAll };
+        rule.Groups = groupIds.Select(g => new ViewerRuleGroup { ViewerRuleId = rule.Id, GroupId = g }).ToList();
+        return rule;
+    }
+
+    private static ViewerRule HideUserRule(string userId, bool applyToAll = true, params string[] groupIds)
+    {
+        var rule = new ViewerRule { Id = 1, Kind = ViewerRuleKind.HideUser, UserId = userId, ApplyToAllGroups = applyToAll };
+        rule.Groups = groupIds.Select(g => new ViewerRuleGroup { ViewerRuleId = rule.Id, GroupId = g }).ToList();
+        return rule;
+    }
+
     private static MaskingRuleSet CreateRuleSet(
         NameDisplayMode mode = NameDisplayMode.MaskMiddle,
         IReadOnlyList<MaskKeyword>? keywords = null,
         IReadOnlyDictionary<string, string>? aliases = null,
+        IReadOnlyList<ViewerRule>? hideRules = null,
         PiiMaskingSettings? pii = null) =>
-        new(mode, keywords ?? [], aliases ?? new Dictionary<string, string>(), pii);
+        new(mode, keywords ?? [], aliases ?? new Dictionary<string, string>(), hideRules ?? [], pii);
 
     [Fact]
     public void MaskText_NoMatchingKeyword_ReturnsUnchanged()
@@ -307,5 +322,58 @@ public class MaskingRuleSetTests
 
         var expected = "我的**是" + MaskMiddleExpected("A123456789") + "，別跟別人說";
         Assert.Equal(expected, rules.MaskText("G1", "我的密碼是A123456789，別跟別人說"));
+    }
+
+    // === 隱藏規則：關鍵字不分大小寫、子字串命中、範圍限定、空值邊界 ===
+
+    [Theory]
+    [InlineData("password", "my password is safe", true)]
+    [InlineData("password", "my PASSWORD is safe", true)]
+    [InlineData("password", "PassWord123", true)]
+    [InlineData("password", "hello world", false)]
+    public void ShouldHideText_CaseInsensitiveSubstringMatch_ReturnsExpected(string keyword, string text, bool expected)
+    {
+        var rules = CreateRuleSet(hideRules: [HideKeywordRule(keyword)]);
+
+        Assert.Equal(expected, rules.ShouldHideText("G1", text));
+    }
+
+    [Fact]
+    public void ShouldHideText_GroupScoped_OnlyAppliesToSpecifiedGroup()
+    {
+        var rules = CreateRuleSet(hideRules: [HideKeywordRule("secret", applyToAll: false, "G1")]);
+
+        Assert.True(rules.ShouldHideText("G1", "this is secret"));
+        Assert.False(rules.ShouldHideText("G2", "this is secret"));
+    }
+
+    [Fact]
+    public void ShouldHideUser_GroupScopedAndGlobal_MatchesCorrectly()
+    {
+        var rules = CreateRuleSet(hideRules:
+        [
+            HideUserRule("U_GLOBAL", applyToAll: true),
+            HideUserRule("U_LOCAL", applyToAll: false, "G1")
+        ]);
+
+        Assert.True(rules.ShouldHideUser("G1", "U_GLOBAL"));
+        Assert.True(rules.ShouldHideUser("G2", "U_GLOBAL"));
+        Assert.True(rules.ShouldHideUser("G1", "U_LOCAL"));
+        Assert.False(rules.ShouldHideUser("G2", "U_LOCAL"));
+        Assert.False(rules.ShouldHideUser("G1", "U_OTHER"));
+    }
+
+    [Fact]
+    public void ShouldHideTextAndUser_EmptyAndNullBoundaries_ReturnsFalse()
+    {
+        var rules = CreateRuleSet(hideRules:
+        [
+            HideKeywordRule("secret"),
+            HideUserRule("U1")
+        ]);
+
+        Assert.False(rules.ShouldHideText("G1", null));
+        Assert.False(rules.ShouldHideText("G1", ""));
+        Assert.False(rules.ShouldHideUser("G1", null));
     }
 }

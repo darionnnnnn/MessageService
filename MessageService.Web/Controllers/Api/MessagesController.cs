@@ -40,30 +40,48 @@ public class MessagesController(
         // 靠放大天數視窗也一定能觸及所有仍保留的訊息
         days = Math.Clamp(days, 1, MaxDays);
 
-        List<MessageRow> rows;
-        bool truncated;
+        // 一個請求只載入一次遮蔽與隱藏規則快照，套用邏輯全是同步運算，不會每則訊息各打一次 DB
+        var maskingRules = await maskingService.LoadRulesAsync(cancellationToken);
+        var hiddenUserIds = maskingRules.GetHiddenUserIds(groupId);
+
+        List<MessageRow> unfilteredRows = [];
+        List<MessageRow> visibleRows = [];
+        bool truncated = false;
 
         if (aroundId is { } around)
         {
-            var aroundResult = await GetMessagesAroundAnchorAsync(groupId, around, cancellationToken);
-            if (aroundResult is null)
+            var anchor = await dbContext.GroupMessages
+                .AsNoTracking()
+                .Where(m => m.Id == around && m.GroupId == groupId)
+                .Select(m => new { m.UserId, m.Text })
+                .FirstOrDefaultAsync(cancellationToken);
+
+            // 錨點訊息不存在，或錨點本身被隱藏（人員或關鍵字）時回 404
+            if (anchor is null ||
+                maskingRules.ShouldHideUser(groupId, anchor.UserId) ||
+                maskingRules.ShouldHideText(groupId, anchor.Text))
             {
                 return NotFound();
             }
-            (rows, truncated) = aroundResult.Value;
+
+            var aroundResult = await GetMessagesAroundAnchorAsync(groupId, around, hiddenUserIds, cancellationToken);
+            unfilteredRows = aroundResult.Rows;
+            truncated = aroundResult.Truncated;
+            visibleRows = unfilteredRows
+                .Where(r => !maskingRules.ShouldHideText(groupId, r.Text))
+                .ToList();
         }
         else
         {
-            IQueryable<GroupMessage> query = dbContext.GroupMessages.Where(m => m.GroupId == groupId);
+            const int MaxRefetchIterations = 5;
+            var currentBeforeId = beforeId;
+            var currentAfterId = afterId;
+            DateTimeOffset? currentCursorTimestamp = null;
 
-            if (afterId is { } after)
-            {
-                query = query.Where(m => m.Id > after);
-            }
-            else if (beforeId is { } before)
+            if (currentBeforeId is { } initialBefore)
             {
                 var cursor = await dbContext.GroupMessages
-                    .Where(m => m.Id == before)
+                    .Where(m => m.Id == initialBefore && m.GroupId == groupId)
                     .Select(m => new { m.EventTimestamp })
                     .FirstOrDefaultAsync(cancellationToken);
 
@@ -72,57 +90,115 @@ public class MessagesController(
                     return NotFound();
                 }
 
-                // 下一則更早訊息（依 Id，即實際到達順序）。若它跟游標之間的空窗比 days 還長，
-                // 就改以它為基準開窗；否則群組沉寂超過一個視窗時，查詢永遠回空、游標不會前進，
-                // 使用者會一直按「載入更早」卻什麼都不會出現
-                var nextOlder = await dbContext.GroupMessages
-                    .Where(m => m.GroupId == groupId && m.Id < before)
-                    .OrderByDescending(m => m.Id)
-                    .Select(m => new { m.EventTimestamp })
-                    .FirstOrDefaultAsync(cancellationToken);
+                currentCursorTimestamp = cursor.EventTimestamp;
+            }
 
-                var anchor = cursor.EventTimestamp;
-                var plainCutoff = anchor.AddDays(-days);
-                if (nextOlder is not null && nextOlder.EventTimestamp < plainCutoff)
+            for (var iteration = 0; iteration < MaxRefetchIterations; iteration++)
+            {
+                IQueryable<GroupMessage> query = dbContext.GroupMessages.Where(m => m.GroupId == groupId);
+                if (hiddenUserIds.Count > 0)
                 {
-                    anchor = nextOlder.EventTimestamp;
+                    query = query.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
                 }
 
-                var cutoff = anchor.AddDays(-days);
-                query = query.Where(m => m.Id < before && m.EventTimestamp >= cutoff);
+                if (currentAfterId is { } after)
+                {
+                    query = query.Where(m => m.Id > after);
+                }
+                else if (currentBeforeId is { } before)
+                {
+                    // 下一則更早訊息（依 Id，即實際到達順序）。若它跟游標之間的空窗比 days 還長，
+                    // 就改以它為基準開窗；否則群組沉寂超過一個視窗時，查詢永遠回空、游標不會前進，
+                    // 使用者會一直按「載入更早」卻什麼都不會出現
+                    IQueryable<GroupMessage> olderQuery = dbContext.GroupMessages
+                        .Where(m => m.GroupId == groupId && m.Id < before);
+                    if (hiddenUserIds.Count > 0)
+                    {
+                        olderQuery = olderQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
+                    }
+
+                    var nextOlder = await olderQuery
+                        .OrderByDescending(m => m.Id)
+                        .Select(m => new { m.EventTimestamp })
+                        .FirstOrDefaultAsync(cancellationToken);
+
+                    var anchor = currentCursorTimestamp!.Value;
+                    var plainCutoff = anchor.AddDays(-days);
+                    if (nextOlder is not null && nextOlder.EventTimestamp < plainCutoff)
+                    {
+                        anchor = nextOlder.EventTimestamp;
+                    }
+
+                    var cutoff = anchor.AddDays(-days);
+                    query = query.Where(m => m.Id < before && m.EventTimestamp >= cutoff);
+                }
+                else
+                {
+                    var cutoff = DateTimeOffset.UtcNow.AddDays(-days);
+                    query = query.Where(m => m.EventTimestamp >= cutoff);
+                }
+
+                // 截斷方向依查詢意圖而定：afterId（輪詢）要保留離游標最近、時間上最早的那批，往前追趕；
+                // 初載／beforeId 都是「往回看」的視窗，越接近游標（或現在）越優先，被丟的是視窗裡
+                // 更久遠的那一批。多撈一筆（MessageWindowLimit + 1）用來判斷是否真的被截斷，
+                // 不必另外一次 COUNT 查詢。
+                IOrderedQueryable<GroupMessage> capOrdered = currentAfterId is not null
+                    ? query.OrderBy(m => m.Id)
+                    : query.OrderByDescending(m => m.Id);
+
+                var capped = await capOrdered
+                    .Take(MessageWindowLimit + 1)
+                    .Select(MessageRow.Projection)
+                    .ToListAsync(cancellationToken);
+
+                truncated = capped.Count > MessageWindowLimit;
+                unfilteredRows = capped.Take(MessageWindowLimit).OrderBy(r => r.Id).ToList();
+
+                // 關鍵字隱藏在記憶體過濾（撈回來後、套遮蔽前）
+                visibleRows = unfilteredRows
+                    .Where(r => !maskingRules.ShouldHideText(groupId, r.Text))
+                    .ToList();
+
+                if (visibleRows.Count > 0)
+                {
+                    break;
+                }
+
+                // 可見數為 0，判斷是否符合續撈條件（只有 beforeId 與 afterId 續撈；days= 初載不續撈）
+                if (currentBeforeId is not null && unfilteredRows.Count > 0)
+                {
+                    var oldestBatchId = unfilteredRows[0].Id;
+                    IQueryable<GroupMessage> olderExistQuery = dbContext.GroupMessages
+                        .Where(m => m.GroupId == groupId && m.Id < oldestBatchId);
+                    if (hiddenUserIds.Count > 0)
+                    {
+                        olderExistQuery = olderExistQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
+                    }
+
+                    var hasOlder = await olderExistQuery.AnyAsync(cancellationToken);
+                    if (hasOlder)
+                    {
+                        currentBeforeId = oldestBatchId;
+                        currentCursorTimestamp = unfilteredRows[0].EventTimestamp;
+                        continue;
+                    }
+                }
+                else if (currentAfterId is not null && unfilteredRows.Count >= MessageWindowLimit)
+                {
+                    currentAfterId = unfilteredRows[^1].Id;
+                    continue;
+                }
+
+                break;
             }
-            else
-            {
-                var cutoff = DateTimeOffset.UtcNow.AddDays(-days);
-                query = query.Where(m => m.EventTimestamp >= cutoff);
-            }
-
-            // 截斷方向依查詢意圖而定：afterId（輪詢）要保留離游標最近、時間上最早的那批，往前追趕；
-            // 初載／beforeId 都是「往回看」的視窗，越接近游標（或現在）越優先，被丟的是視窗裡
-            // 更久遠的那一批。多撈一筆（MessageWindowLimit + 1）用來判斷是否真的被截斷，
-            // 不必另外一次 COUNT 查詢。
-            IOrderedQueryable<GroupMessage> capOrdered = afterId is not null
-                ? query.OrderBy(m => m.Id)
-                : query.OrderByDescending(m => m.Id);
-
-            var capped = await capOrdered
-                .Take(MessageWindowLimit + 1)
-                .Select(MessageRow.Projection)
-                .ToListAsync(cancellationToken);
-
-            truncated = capped.Count > MessageWindowLimit;
-            rows = capped.Take(MessageWindowLimit).OrderBy(r => r.Id).ToList();
         }
 
-        var userIds = rows.Select(r => r.UserId).Where(id => id is not null).Cast<string>().Distinct().ToList();
+        var userIds = visibleRows.Select(r => r.UserId).Where(id => id is not null).Cast<string>().Distinct().ToList();
         var members = await dbContext.GroupMembers
             .AsNoTracking()
             .Where(m => m.GroupId == groupId && userIds.Contains(m.UserId))
             .Select(m => new { m.UserId, m.DisplayName, m.PictureUrl, HasPicture = m.Picture != null })
             .ToDictionaryAsync(m => m.UserId, cancellationToken);
-
-        // 一個請求只載入一次遮蔽規則，套用到每則訊息時全是同步運算，不會每則訊息各打一次 DB
-        var maskingRules = await maskingService.LoadRulesAsync(cancellationToken);
 
         // 只有 Anonymous 模式才需要查/指派永久代號；其他模式完全不打這張表
         IReadOnlyDictionary<string, AnonymousIdentityInfo> anonymousIdentities =
@@ -132,7 +208,7 @@ public class MessagesController(
             anonymousIdentities = await anonymousIdentityService.GetOrAssignAsync(groupId, userIds, cancellationToken);
         }
 
-        var messages = rows.Select(r =>
+        var messages = visibleRows.Select(r =>
         {
             var text = r.Text is null ? null : maskingRules.MaskText(groupId, r.Text);
             var content = r.Content is null
@@ -170,23 +246,49 @@ public class MessagesController(
                 profile.ProfileResolved);
         }).ToList();
 
-        // hasMore：初載/往前加載都要判斷是否還有更早的訊息；輪詢（afterId）不需要，省一次查詢
-        var oldestFetchedId = messages.Count > 0 ? messages[0].Id : beforeId ?? long.MaxValue;
-        var hasMore = afterId is null &&
-            await dbContext.GroupMessages.AnyAsync(m => m.GroupId == groupId && m.Id < oldestFetchedId, cancellationToken);
+        // 游標契約：OldestId 與 LatestId 一律是未過濾集合的最小／最大 Id
+        var oldestId = unfilteredRows.Count > 0 ? unfilteredRows[0].Id : (long?)null;
 
-        // 初載時即使畫面上顯示的天數視窗內剛好沒有訊息，前端輪詢仍需要一個基準 id 才能偵測後續新訊息；
-        // 往前加載/輪詢本身不需要，只有初載才算，省不必要的查詢
         long? latestId = null;
-        if (beforeId is null && afterId is null && aroundId is null)
+        if (afterId is not null)
         {
-            latestId = await dbContext.GroupMessages
-                .Where(m => m.GroupId == groupId)
-                .Select(m => (long?)m.Id)
-                .MaxAsync(cancellationToken);
+            latestId = unfilteredRows.Count > 0 ? unfilteredRows[^1].Id : null;
+        }
+        else if (beforeId is null && aroundId is null)
+        {
+            // 初載時即使畫面上顯示的天數視窗內剛好沒有訊息，前端輪詢仍需要一個基準 id 才能偵測後續新訊息；
+            // 往前加載/輪詢本身不需要，只有初載才算，省不必要的查詢
+            if (unfilteredRows.Count > 0)
+            {
+                latestId = unfilteredRows[^1].Id;
+            }
+            else
+            {
+                IQueryable<GroupMessage> latestQuery = dbContext.GroupMessages
+                    .Where(m => m.GroupId == groupId);
+                if (hiddenUserIds.Count > 0)
+                {
+                    latestQuery = latestQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
+                }
+
+                latestId = await latestQuery
+                    .Select(m => (long?)m.Id)
+                    .MaxAsync(cancellationToken);
+            }
         }
 
-        return Ok(new MessagesPageDto(messages, hasMore, latestId, truncated));
+        // hasMore：初載/往前加載都要判斷是否還有更早的訊息；輪詢（afterId）不需要，省一次查詢
+        var oldestFetchedId = unfilteredRows.Count > 0 ? unfilteredRows[0].Id : beforeId ?? long.MaxValue;
+        IQueryable<GroupMessage> olderHistoryQuery = dbContext.GroupMessages
+            .Where(m => m.GroupId == groupId && m.Id < oldestFetchedId);
+        if (hiddenUserIds.Count > 0)
+        {
+            olderHistoryQuery = olderHistoryQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
+        }
+
+        var hasMore = afterId is null && await olderHistoryQuery.AnyAsync(cancellationToken);
+
+        return Ok(new MessagesPageDto(messages, hasMore, latestId, truncated, oldestId));
     }
 
     private record MessageContentRow(long Id, string? FileName, string? ContentType, DownloadStatus DownloadStatus);
@@ -211,30 +313,30 @@ public class MessagesController(
     /// 同一側（例如錨點是群組最早的訊息，500 則全部來自較新的那一側）；新版是「兩側各最多
     /// MessageWindowLimit/2 則」，任一側不足額不會把配額讓給另一側。對搜尋跳轉場景（使用者
     /// 從搜尋結果跳到某則訊息，通常想看的是它前後的對話脈絡）這個差異感覺不出來，換到的是
-    /// 兩段查詢都能用索引。
-    ///
-    /// 回傳 null 代表錨點不存在（呼叫端應回 404）。</summary>
-    private async Task<(List<MessageRow> Rows, bool Truncated)?> GetMessagesAroundAnchorAsync(
-        string groupId, long around, CancellationToken cancellationToken)
+    /// 兩段查詢都能用索引。</summary>
+    private async Task<(List<MessageRow> Rows, bool Truncated)> GetMessagesAroundAnchorAsync(
+        string groupId, long around, IReadOnlySet<string> hiddenUserIds, CancellationToken cancellationToken)
     {
-        var anchorExists = await dbContext.GroupMessages
-            .AnyAsync(m => m.Id == around && m.GroupId == groupId, cancellationToken);
-        if (!anchorExists)
-        {
-            return null;
-        }
-
         var halfWindow = MessageWindowLimit / 2;
 
-        var olderOrEqual = await dbContext.GroupMessages
-            .Where(m => m.GroupId == groupId && m.Id <= around)
+        IQueryable<GroupMessage> olderQuery = dbContext.GroupMessages
+            .Where(m => m.GroupId == groupId && m.Id <= around);
+        IQueryable<GroupMessage> newerQuery = dbContext.GroupMessages
+            .Where(m => m.GroupId == groupId && m.Id > around);
+
+        if (hiddenUserIds.Count > 0)
+        {
+            olderQuery = olderQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
+            newerQuery = newerQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
+        }
+
+        var olderOrEqual = await olderQuery
             .OrderByDescending(m => m.Id)
             .Take(halfWindow + 1)
             .Select(MessageRow.Projection)
             .ToListAsync(cancellationToken);
 
-        var newer = await dbContext.GroupMessages
-            .Where(m => m.GroupId == groupId && m.Id > around)
+        var newer = await newerQuery
             .OrderBy(m => m.Id)
             .Take(halfWindow + 1)
             .Select(MessageRow.Projection)
