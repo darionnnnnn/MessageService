@@ -217,6 +217,126 @@
             || matchesUserKind(rules, 'HighlightUser', message, groupId);
     }
 
+    // === 訊息合併 ===
+    //
+    // 「連續命中同一個合併關鍵字」的訊息收合成一列。什麼算「連續」：畫面順序上相鄰、
+    // 同一天、都是文字訊息、而且命中的是**同一個**關鍵字。中間插進任何不符合的訊息就中斷，
+    // 下一則再命中時重新累計。
+    //
+    // 這裡只算「要產生哪些列」，不碰 DOM——同一份邏輯要能在 Node 測試裡跑。
+
+    /// 一則訊息命中的合併關鍵字（沒有則為 null）。命中多個時取最長的那個：
+    /// 同時有「+1」與「+10」規則時，「OO+10」應該歸在「+10」這一組，不是「+1」
+    function mergeKeywordOf(rules, message, groupId) {
+        if (!message || message.messageType !== 'text') {
+            return null;
+        }
+        const matched = matchedKeywords(rules, 'MergeKeyword', message, groupId);
+        return matched.length > 0 ? matched[0] : null;
+    }
+
+    /// 把一批訊息算成一串操作。每個操作是下列之一：
+    ///   { type: 'separator', message }        插一條日期分隔線
+    ///   { type: 'message', message, showAvatarAndName }  一般訊息列
+    ///   { type: 'group', keyword, dateKey, messages }    合併列（至少兩則）
+    ///
+    /// tail 是「接續點的狀態」，讓呼叫端能跨批次接續（輪詢一則一則進來也要能併進上一列）：
+    ///   { dateKey, senderId, mergeKeyword, groupMessages }
+    /// 回傳 { operations, tail }。
+    function planMessageRows(rules, messages, groupId, tail) {
+        const operations = [];
+        let dateKey = tail?.dateKey ?? null;
+        let senderId = tail?.senderId ?? null;
+        let mergeKeyword = tail?.mergeKeyword ?? null;
+        let groupMessages = tail?.groupMessages ? tail.groupMessages.slice() : [];
+
+        // 把累積中的那一組結算掉：滿兩則才成為合併列，只有一則就退回普通訊息列
+        function flush() {
+            if (groupMessages.length === 0) {
+                return;
+            }
+            if (groupMessages.length === 1) {
+                operations.push({ type: 'message', message: groupMessages[0], showAvatarAndName: true });
+            } else {
+                operations.push({
+                    type: 'group',
+                    keyword: mergeKeyword,
+                    dateKey,
+                    messages: groupMessages.slice()
+                });
+            }
+            groupMessages = [];
+            mergeKeyword = null;
+            // 合併列之後發言者連續性歸零：下一則一般訊息要重新長出頭貼與名稱
+            senderId = null;
+        }
+
+        for (const message of messages) {
+            const key = dateKeyOf(message);
+            if (key !== dateKey) {
+                flush();
+                operations.push({ type: 'separator', message });
+                dateKey = key;
+                senderId = null;
+            }
+
+            const keyword = mergeKeywordOf(rules, message, groupId);
+
+            if (keyword !== null && keyword === mergeKeyword) {
+                // 同一組繼續累積
+                groupMessages.push(message);
+                continue;
+            }
+
+            // 命中別的關鍵字、或這則不命中：先把上一組結算掉
+            flush();
+
+            if (keyword !== null) {
+                mergeKeyword = keyword;
+                groupMessages = [message];
+                continue;
+            }
+
+            const showAvatarAndName = message.userId !== senderId;
+            senderId = message.userId;
+            operations.push({ type: 'message', message, showAvatarAndName });
+        }
+
+        // 尾端那一組先不結算：下一批可能還會接上去。呼叫端要顯示時自己看 tail
+        return {
+            operations,
+            tail: { dateKey, senderId, mergeKeyword, groupMessages: groupMessages.slice() }
+        };
+    }
+
+    /// 把 tail 裡還沒結算的那一組收掉，得到最後的操作（呼叫端在這一批渲染完後呼叫）
+    function flushTail(tail) {
+        if (!tail || tail.groupMessages.length === 0) {
+            return { operations: [], tail: { ...tail, mergeKeyword: null, groupMessages: [] } };
+        }
+        if (tail.groupMessages.length === 1) {
+            return {
+                operations: [{ type: 'message', message: tail.groupMessages[0], showAvatarAndName: true }],
+                tail: { dateKey: tail.dateKey, senderId: tail.groupMessages[0].userId, mergeKeyword: null, groupMessages: [] }
+            };
+        }
+        return {
+            operations: [{
+                type: 'group',
+                keyword: tail.mergeKeyword,
+                dateKey: tail.dateKey,
+                messages: tail.groupMessages.slice()
+            }],
+            tail: { dateKey: tail.dateKey, senderId: null, mergeKeyword: null, groupMessages: [] }
+        };
+    }
+
+    function dateKeyOf(message) {
+        // 與 chat.js 的 dateKey 同一套：以本地時區的年月日為準
+        const d = new Date(message.eventTimestamp);
+        return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+    }
+
     return {
         LOCAL_RULES_STORAGE_KEY,
         RULE_DEFAULT_STORE_KEY,
@@ -237,6 +357,10 @@
         matchesScope,
         matchedKeywords,
         matchesUserKind,
-        isHighlighted
+        isHighlighted,
+        mergeKeywordOf,
+        planMessageRows,
+        flushTail,
+        dateKeyOf
     };
 });

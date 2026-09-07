@@ -201,3 +201,146 @@ test('右鍵新增的預設儲存位置', () => {
     rules.saveDefaultStore(storage, '亂填');
     assert.strictEqual(rules.loadDefaultStore(storage), 'global', '不認識的值回退成全站');
 });
+
+// === 訊息合併 ===
+
+function msg(id, text, userId = 'U1', day = 1, type = 'text') {
+    return {
+        id,
+        text,
+        userId,
+        messageType: type,
+        eventTimestamp: new Date(2026, 0, day, 10, 0, 0).toISOString()
+    };
+}
+
+const mergeRuleSet = rules.mergeRules([
+    { id: 1, kind: 'MergeKeyword', keyword: '+1', applyToAllGroups: true, groupIds: [] }
+], []);
+
+function plan(messages, ruleSet = mergeRuleSet) {
+    const first = rules.planMessageRows(ruleSet, messages, 'G1', null);
+    const last = rules.flushTail(first.tail);
+    return first.operations.concat(last.operations);
+}
+
+test('合併：連續三則命中收成一列', () => {
+    const ops = plan([msg(1, 'AA+1'), msg(2, 'BB+1'), msg(3, 'CC+1')]);
+    const groups = ops.filter(o => o.type === 'group');
+    assert.strictEqual(groups.length, 1);
+    assert.strictEqual(groups[0].keyword, '+1');
+    assert.deepStrictEqual(groups[0].messages.map(m => m.id), [1, 2, 3]);
+});
+
+test('合併：只有一則不收合，維持普通訊息列', () => {
+    const ops = plan([msg(1, 'AA+1')]);
+    assert.strictEqual(ops.filter(o => o.type === 'group').length, 0);
+    assert.strictEqual(ops.filter(o => o.type === 'message').length, 1);
+});
+
+test('合併：被不命中的訊息中斷後重新累計', () => {
+    const ops = plan([
+        msg(1, 'AA+1'), msg(2, 'BB+1'),
+        msg(3, '插話'),
+        msg(4, 'CC+1'), msg(5, 'DD+1')
+    ]);
+    const groups = ops.filter(o => o.type === 'group');
+    assert.strictEqual(groups.length, 2, '中斷後要重新累計成第二組');
+    assert.deepStrictEqual(groups[0].messages.map(m => m.id), [1, 2]);
+    assert.deepStrictEqual(groups[1].messages.map(m => m.id), [4, 5]);
+});
+
+test('合併：跨日中斷', () => {
+    const ops = plan([
+        msg(1, 'AA+1', 'U1', 1), msg(2, 'BB+1', 'U1', 1),
+        msg(3, 'CC+1', 'U1', 2), msg(4, 'DD+1', 'U1', 2)
+    ]);
+    const groups = ops.filter(o => o.type === 'group');
+    assert.strictEqual(groups.length, 2, '不同日期不能併成一列');
+    assert.strictEqual(ops.filter(o => o.type === 'separator').length, 2);
+});
+
+test('合併：不同關鍵字各自成列', () => {
+    const twoKeywords = rules.mergeRules([
+        { id: 1, kind: 'MergeKeyword', keyword: '+1', applyToAllGroups: true, groupIds: [] },
+        { id: 2, kind: 'MergeKeyword', keyword: '收到', applyToAllGroups: true, groupIds: [] }
+    ], []);
+    const ops = plan([
+        msg(1, 'AA+1'), msg(2, 'BB+1'),
+        msg(3, '收到'), msg(4, '我也收到')
+    ], twoKeywords);
+    const groups = ops.filter(o => o.type === 'group');
+    assert.strictEqual(groups.length, 2);
+    assert.strictEqual(groups[0].keyword, '+1');
+    assert.strictEqual(groups[1].keyword, '收到');
+});
+
+test('合併：命中多個關鍵字時取最長的那個', () => {
+    const overlapping = rules.mergeRules([
+        { id: 1, kind: 'MergeKeyword', keyword: '+1', applyToAllGroups: true, groupIds: [] },
+        { id: 2, kind: 'MergeKeyword', keyword: '+10', applyToAllGroups: true, groupIds: [] }
+    ], []);
+    // 「+10」同時含有「+1」，應歸在「+10」這一組
+    const ops = plan([msg(1, 'AA+10'), msg(2, 'BB+10')], overlapping);
+    const group = ops.find(o => o.type === 'group');
+    assert.strictEqual(group.keyword, '+10');
+});
+
+test('合併：非文字訊息不參與（貼圖不會被併進去）', () => {
+    const ops = plan([
+        msg(1, 'AA+1'), msg(2, 'BB+1'),
+        msg(3, null, 'U1', 1, 'sticker'),
+        msg(4, 'CC+1'), msg(5, 'DD+1')
+    ]);
+    const groups = ops.filter(o => o.type === 'group');
+    assert.strictEqual(groups.length, 2, '貼圖要中斷合併');
+});
+
+test('合併：輪詢逐則接進來能累加到同一列', () => {
+    // 第一批兩則
+    let step = rules.planMessageRows(mergeRuleSet, [msg(1, 'AA+1'), msg(2, 'BB+1')], 'G1', null);
+    assert.strictEqual(step.operations.filter(o => o.type === 'group').length, 0,
+        '尾端那組先不結算，下一批可能還會接上去');
+    assert.strictEqual(step.tail.groupMessages.length, 2);
+
+    // 第二批再一則，應該累加到同一組
+    step = rules.planMessageRows(mergeRuleSet, [msg(3, 'CC+1')], 'G1', step.tail);
+    assert.strictEqual(step.tail.groupMessages.length, 3);
+
+    const final = rules.flushTail(step.tail);
+    const group = final.operations.find(o => o.type === 'group');
+    assert.deepStrictEqual(group.messages.map(m => m.id), [1, 2, 3]);
+});
+
+test('合併：跨批次被中斷時前一組會結算', () => {
+    let step = rules.planMessageRows(mergeRuleSet, [msg(1, 'AA+1'), msg(2, 'BB+1')], 'G1', null);
+    step = rules.planMessageRows(mergeRuleSet, [msg(3, '插話')], 'G1', step.tail);
+    const groups = step.operations.filter(o => o.type === 'group');
+    assert.strictEqual(groups.length, 1, '被中斷時上一組要在這一批結算掉');
+    assert.deepStrictEqual(groups[0].messages.map(m => m.id), [1, 2]);
+});
+
+test('合併：範圍不符的規則不生效', () => {
+    const scoped = rules.mergeRules([
+        { id: 1, kind: 'MergeKeyword', keyword: '+1', applyToAllGroups: false, groupIds: ['G9'] }
+    ], []);
+    const first = rules.planMessageRows(scoped, [msg(1, 'AA+1'), msg(2, 'BB+1')], 'G1', null);
+    const ops = first.operations.concat(rules.flushTail(first.tail).operations);
+    assert.strictEqual(ops.filter(o => o.type === 'group').length, 0);
+});
+
+test('合併：合併列之後的一般訊息重新長出頭貼', () => {
+    const ops = plan([msg(1, 'AA+1', 'U1'), msg(2, 'BB+1', 'U1'), msg(3, '之後', 'U1')]);
+    const after = ops.filter(o => o.type === 'message').at(-1);
+    assert.strictEqual(after.showAvatarAndName, true,
+        '合併列打斷了連續性，同一個人的下一則也要重新顯示頭貼與名稱');
+});
+
+test('合併：單則命中後被中斷，退回普通訊息列（不是只有一則的合併列）', () => {
+    // 這條走的是「中途結算」那條路徑，跟上面「只有一則」那條走的尾端結算不同分支
+    const ops = plan([msg(1, 'AA+1'), msg(2, '插話'), msg(3, 'BB+1'), msg(4, 'CC+1')]);
+    const groups = ops.filter(o => o.type === 'group');
+    assert.strictEqual(groups.length, 1, '前面那則單獨命中的不該變成合併列');
+    assert.deepStrictEqual(groups[0].messages.map(m => m.id), [3, 4]);
+    assert.strictEqual(ops.filter(o => o.type === 'message').length, 2, '第 1 則與第 2 則都是普通列');
+});
