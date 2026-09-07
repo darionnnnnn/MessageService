@@ -85,6 +85,10 @@
         fullscreen: false,
         pendingDeleteModalHide: false,
         pendingHideUserModalHide: false,
+        // 合併列的接續狀態：尾端那一組先不結算，下一批進來要能接上去（見 rules.js 的 tail）
+        appendTail: null,
+        trailingPendingCount: 0,
+        mergedModalFocusId: null,
         // 進入全螢幕前手機版是否已在對話面板，離開時據此還原 mobile-chat-open
         hadMobileChatOpenBeforeFullscreen: false,
         pendingContentIds: new Set(),
@@ -448,6 +452,16 @@
             if (bubble) {
                 bubble.classList.toggle('highlighted', isHighlighted(message));
             }
+        }
+
+        // 合併列沒有 .bubble，也不只對應一則訊息：任一成員命中就整列發光
+        for (const merged of els.messageList.querySelectorAll('.merged-row')) {
+            const ids = (merged.dataset.messageIds || '').split(',').map(Number);
+            const anyHit = ids.some(id => {
+                const message = state.messagesCache.get(id);
+                return message ? isHighlighted(message) : false;
+            });
+            merged.classList.toggle('highlighted', anyHit);
         }
     }
 
@@ -1486,6 +1500,100 @@
         return row;
     }
 
+    /// 合併列：不掛 .message-row。高亮重算、搜尋上色、Pending 內容更新、進場動畫都以
+    /// .message-row 逐列處理且只認單一 data-message-id，掛上去會被那些迴圈誤處理
+    function createMergedRow(op) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'merged-row';
+        row.dataset.mergeKeyword = op.keyword;
+        row.dataset.dateKey = op.dateKey;
+        row.dataset.messageIds = op.messages.map(m => m.id).join(',');
+
+        // 任一成員命中高亮，整列就發光——不然被合併起來的重要訊息會失去提示
+        if (op.messages.some(m => isHighlighted(m))) {
+            row.classList.add('highlighted');
+        }
+
+        const keywordEl = document.createElement('span');
+        keywordEl.className = 'merged-keyword';
+        keywordEl.textContent = op.keyword;
+        row.appendChild(keywordEl);
+
+        const countEl = document.createElement('span');
+        countEl.className = 'merged-count';
+        countEl.textContent = `${op.messages.length} 則`;
+        row.appendChild(countEl);
+
+        const names = [];
+        for (const m of op.messages) {
+            if (m.displayName && !names.includes(m.displayName)) {
+                names.push(m.displayName);
+            }
+        }
+        const namesEl = document.createElement('span');
+        namesEl.className = 'merged-names';
+        namesEl.textContent = names.length > 3
+            ? `${names.slice(0, 3).join('、')} 等 ${names.length} 人`
+            : names.join('、');
+        row.appendChild(namesEl);
+
+        const timeEl = document.createElement('span');
+        timeEl.className = 'msg-time';
+        timeEl.textContent = formatTime(op.messages[op.messages.length - 1].eventTimestamp);
+        row.appendChild(timeEl);
+
+        row.title = '點擊展開';
+        row.addEventListener('click', () => openMergedModal(op));
+        return row;
+    }
+
+    /// 展開合併列：並排顯示，一次盡量多則，方便逐則確認
+    function openMergedModal(op) {
+        els.mergedModalTitle.textContent = `${op.keyword}（${op.messages.length} 則）`;
+        els.mergedModalBody.innerHTML = '';
+
+        for (const message of op.messages) {
+            const card = document.createElement('div');
+            card.className = 'merged-card';
+            if (isHighlighted(message)) {
+                card.classList.add('highlighted');
+            }
+            // 搜尋跳轉的目標若落在合併列裡，開啟時標出來是哪一則
+            if (state.mergedModalFocusId != null && message.id === state.mergedModalFocusId) {
+                card.classList.add('focused');
+            }
+
+            const head = document.createElement('div');
+            head.className = 'merged-card-head';
+            head.appendChild(buildAvatarElement('merged-card-avatar', {
+                pictureUrl: message.pictureUrl,
+                iconKey: message.avatarIcon,
+                colorSeed: message.userId || message.displayName || '?'
+            }));
+            const name = document.createElement('span');
+            name.className = 'merged-card-name';
+            name.textContent = message.displayName;
+            head.appendChild(name);
+            const time = document.createElement('span');
+            time.className = 'merged-card-time';
+            time.textContent = formatTime(message.eventTimestamp);
+            head.appendChild(time);
+            card.appendChild(head);
+
+            // 內文沿用一般訊息的組裝：連結、關鍵字上色、XSS 防護全部繼承
+            const body = document.createElement('div');
+            body.className = 'merged-card-body';
+            body.appendChild(buildContentNode(message));
+            card.appendChild(body);
+
+            els.mergedModalBody.appendChild(card);
+        }
+
+        state.mergedModalFocusId = null;
+        bootstrap.Modal.getOrCreateInstance(els.mergedModal).show();
+    }
+
     // 只觀察往下接進來的列。prepend 進來的是「載入更早」的舊訊息，使用者正停在上面讀，
     // 那些列的圖片載入撐高時把畫面拉到底會直接毀掉閱讀位置（訊息少到撐不滿視窗時
     // isNearBottom 恆為真、following 也恆為真，一按載入更早就會被拉走）
@@ -1495,30 +1603,75 @@
         }
     }
 
-    function appendMessages(messages, animate) {
-        const list = els.messageList;
-        for (const message of messages) {
-            state.messagesCache.set(message.id, { text: message.text, userId: message.userId });
-            if (message.userId && message.profileResolved === false) {
-                state.pendingMemberIds.add(message.userId);
-            }
-            const key = dateKey(message.eventTimestamp);
-            if (key !== state.lastAppendedDateKey) {
-                list.appendChild(createDateSeparator(message.eventTimestamp));
-                state.lastAppendedDateKey = key;
-                state.lastAppendedSenderId = null;
-            }
+    function cacheMessage(message) {
+        state.messagesCache.set(message.id, {
+            text: message.text,
+            userId: message.userId,
+            messageType: message.messageType,
+            eventTimestamp: message.eventTimestamp,
+            displayName: message.displayName,
+            pictureUrl: message.pictureUrl,
+            avatarIcon: message.avatarIcon,
+            stickerId: message.stickerId,
+            content: message.content
+        });
+        if (message.userId && message.profileResolved === false) {
+            state.pendingMemberIds.add(message.userId);
+        }
+    }
 
-            const showAvatarAndName = message.userId !== state.lastAppendedSenderId;
-            state.lastAppendedSenderId = message.userId;
-
-            const row = createMessageRow(message, showAvatarAndName);
-            observeRowForRepin(row);
+    /// 把 rules.js 算出來的操作序列變成 DOM。append 與 prepend 共用，
+    /// 差別只在把節點放進 list 還是 fragment
+    function renderOperations(operations, container, animate) {
+        for (const op of operations) {
+            if (op.type === 'separator') {
+                container.appendChild(createDateSeparator(op.message.eventTimestamp));
+                continue;
+            }
+            const row = op.type === 'group'
+                ? createMergedRow(op)
+                : createMessageRow(op.message, op.showAvatarAndName);
             if (animate) {
                 row.classList.add('message-enter');
             }
-            list.appendChild(row);
+            container.appendChild(row);
         }
+    }
+
+    function appendMessages(messages, animate) {
+        const list = els.messageList;
+        for (const message of messages) {
+            cacheMessage(message);
+        }
+
+        // 尾端那一組合併列可能還會被下一批接上去，所以它先留在 tail 裡不渲染；
+        // 這裡把上一次留下的那一組先從畫面上撤掉，等這一批算完再重新畫（見 state.appendTail）
+        removeTrailingPendingGroup();
+
+        const planned = rulesApi.planMessageRows(state.rules, messages, state.groupId, state.appendTail);
+        renderOperations(planned.operations, list, animate);
+
+        // 尾端那一組（可能只有一則、也可能是還在累積的合併列）先畫出來，
+        // 下一批進來時會先撤掉再重畫，使用者看到的是計數持續累加
+        const flushed = rulesApi.flushTail(planned.tail);
+        state.appendTail = planned.tail;
+        state.trailingPendingCount = flushed.operations.length;
+        renderOperations(flushed.operations, list, animate);
+
+        // 只觀察往下接進來的列（見 observeRowForRepin 的說明）
+        for (const row of list.querySelectorAll('.message-row:not([data-repin-observed]), .merged-row:not([data-repin-observed])')) {
+            row.dataset.repinObserved = '1';
+            observeRowForRepin(row);
+        }
+    }
+
+    /// 撤掉「尾端還在累積」的那幾列，讓下一批能重畫成更新後的樣子
+    function removeTrailingPendingGroup() {
+        const count = state.trailingPendingCount ?? 0;
+        for (let i = 0; i < count; i++) {
+            els.messageList.lastElementChild?.remove();
+        }
+        state.trailingPendingCount = 0;
     }
 
     function prependMessages(messages) {
@@ -1539,23 +1692,16 @@
             : null;
 
         const fragment = document.createDocumentFragment();
-        let lastDateKey = null;
-        let lastSenderId = null;
         for (const message of messages) {
-            state.messagesCache.set(message.id, { text: message.text, userId: message.userId });
-            if (message.userId && message.profileResolved === false) {
-                state.pendingMemberIds.add(message.userId);
-            }
-            const key = dateKey(message.eventTimestamp);
-            if (key !== lastDateKey) {
-                fragment.appendChild(createDateSeparator(message.eventTimestamp));
-                lastDateKey = key;
-                lastSenderId = null;
-            }
-            const showAvatarAndName = message.userId !== lastSenderId;
-            lastSenderId = message.userId;
-            fragment.appendChild(createMessageRow(message, showAvatarAndName));
+            cacheMessage(message);
         }
+
+        const planned = rulesApi.planMessageRows(state.rules, messages, state.groupId, null);
+        renderOperations(planned.operations, fragment, false);
+        // prepend 的尾端要立刻結算：它接的是「既有清單的頂端」，不是還會再進來的新訊息
+        const flushed = rulesApi.flushTail(planned.tail);
+        renderOperations(flushed.operations, fragment, false);
+        const lastDateKey = planned.tail.dateKey;
 
         list.insertBefore(fragment, list.firstChild);
 
@@ -2058,7 +2204,17 @@
             updateLoadNewerButton();
             highlightQueryInMessageList(query);
 
-            const targetRow = els.messageList.querySelector(`[data-message-id="${result.messageId}"]`);
+            // 目標可能被收進合併列裡（那一列沒有 data-message-id，只有一串 data-message-ids）。
+            // 這種情況閃爍整個合併列並記下焦點，使用者點開時那張卡片會標出來——
+            // 不自動開視窗，跳轉的預期是「看到它在哪」，不是「彈一個對話框」
+            let targetRow = els.messageList.querySelector(`[data-message-id="${result.messageId}"]`);
+            if (!targetRow) {
+                targetRow = [...els.messageList.querySelectorAll('.merged-row')].find(row =>
+                    (row.dataset.messageIds || '').split(',').includes(String(result.messageId)));
+                if (targetRow) {
+                    state.mergedModalFocusId = result.messageId;
+                }
+            }
             if (targetRow) {
                 targetRow.scrollIntoView({ block: 'center' });
                 targetRow.classList.add('message-highlight-flash');
@@ -2228,6 +2384,9 @@
         state.pendingContentIds.clear();
         state.pendingMemberIds.clear();
         state.memberResolveAttempts.clear();
+        // 合併的接續狀態也要歸零，否則換群組後第一批會接到上一個群組的尾巴
+        state.appendTail = null;
+        state.trailingPendingCount = 0;
         // 換群組就把解析節奏歸零，新群組的名稱／頭貼要從最密的節奏重新追
         state.profilePollTick = 0;
         state.profilePollRound = 0;
@@ -2958,6 +3117,9 @@
             state.pendingDeleteModalHide = false;
         });
 
+        els.mergedModal = $('merged-modal');
+        els.mergedModalTitle = $('merged-modal-title');
+        els.mergedModalBody = $('merged-modal-body');
         els.hideUserModal = $('hide-user-confirm-modal');
         els.hideUserModalP1 = $('hide-user-confirm-p1');
         els.hideUserCancelBtn = $('hide-user-cancel-btn');

@@ -130,6 +130,19 @@
     </div>
 </div>
 
+@* 合併訊息的展開視窗：並排顯示，一次盡量多則，方便逐則確認 *@
+<div class="modal fade" id="merged-modal" tabindex="-1" aria-hidden="true" aria-labelledby="merged-modal-title">
+    <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable modal-fullscreen-md-down">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="merged-modal-title"></h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="關閉"></button>
+            </div>
+            <div class="modal-body merged-modal-body" id="merged-modal-body"></div>
+        </div>
+    </div>
+</div>
+
 @* 隱藏人員的確認：被隱藏的人訊息會從畫面上消失，右鍵選單也就跟著消失，
    解除只能到設定頁的「訊息隱藏」分頁，所以加入前先確認一次 *@
 <div class="modal fade" id="hide-user-confirm-modal" tabindex="-1" aria-hidden="true" aria-labelledby="hide-user-confirm-title">
