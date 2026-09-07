@@ -128,6 +128,34 @@ public partial class MaskingRuleSet(
         return set;
     }
 
+    public bool HasHideRules(string? groupId = null)
+    {
+        foreach (var rule in hideRules)
+        {
+            if (rule.Kind != ViewerRuleKind.HideKeyword && rule.Kind != ViewerRuleKind.HideUser)
+            {
+                continue;
+            }
+
+            if (rule.Kind == ViewerRuleKind.HideKeyword && string.IsNullOrEmpty(rule.Keyword))
+            {
+                continue;
+            }
+
+            if (rule.Kind == ViewerRuleKind.HideUser && string.IsNullOrEmpty(rule.UserId))
+            {
+                continue;
+            }
+
+            if (groupId is null || AppliesToGroup(rule, groupId))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool AppliesToGroup(MaskKeyword rule, string groupId) =>
         rule.ApplyToAllGroups || rule.Groups.Any(g => g.GroupId == groupId);
 

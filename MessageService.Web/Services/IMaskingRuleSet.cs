@@ -26,4 +26,7 @@ public interface IMaskingRuleSet
 
     /// <summary>取得適用於該群組的隱藏人員 userId 集合，供 SQL 查詢排除下推使用。</summary>
     IReadOnlySet<string> GetHiddenUserIds(string groupId);
+
+    /// <summary>該群組是否有適用的隱藏規則（關鍵字或人員）。未指定 groupId 時判斷快照內是否存在任一隱藏規則。</summary>
+    bool HasHideRules(string? groupId = null);
 }

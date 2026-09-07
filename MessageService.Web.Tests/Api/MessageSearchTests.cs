@@ -449,4 +449,172 @@ public class MessageSearchTests : IDisposable
         Assert.NotNull(response.Limit);
         Assert.True(response.Limit.CandidateCapped);
     }
+
+    [Fact]
+    public async Task Search_HideKeyword_MatchesAreExcludedFromResults()
+    {
+        // 隱藏關鍵字命中的訊息不出現在搜尋結果
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "機密",
+                ApplyToAllGroups = true
+            });
+            dbContext.GroupMessages.Add(TextMessage("e1", "G1", "U1", now, "今天去騎腳踏車"));
+            dbContext.GroupMessages.Add(TextMessage("e2", "G1", "U1", now.AddMinutes(1), "今天去騎腳踏車包含機密資訊"));
+            await Task.CompletedTask;
+        });
+
+        var response = await _fixture.Client.GetFromJsonAsync<MessageSearchResponseDto>("/api/messages/search?q=腳踏車");
+        var results = response?.Results;
+
+        Assert.NotNull(results);
+        var hit = Assert.Single(results!);
+        Assert.Equal("今天去騎腳踏車", hit.Snippet);
+    }
+
+    [Fact]
+    public async Task Search_HideUser_MatchesAreExcludedFromResults_IncludingNameMatchPath()
+    {
+        // 隱藏人員的訊息不出現（含名稱命中那條路徑——被隱藏的人不該因為名字符合而讓他的訊息全部冒出來）
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.GroupMembers.Add(new GroupMember { GroupId = "G1", UserId = "U_HIDDEN", DisplayName = "小明", UpdatedAt = now });
+            dbContext.GroupMembers.Add(new GroupMember { GroupId = "G1", UserId = "U_VISIBLE", DisplayName = "小明的好友", UpdatedAt = now });
+            (await dbContext.ViewerSettings.SingleAsync()).NameDisplayMode = NameDisplayMode.Original;
+
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideUser,
+                UserId = "U_HIDDEN",
+                ApplyToAllGroups = true
+            });
+
+            // U_HIDDEN 的訊息（名稱比對符合但人員被隱藏）
+            dbContext.GroupMessages.Add(TextMessage("e1", "G1", "U_HIDDEN", now.AddMinutes(1), "被隱藏人的訊息1"));
+            dbContext.GroupMessages.Add(TextMessage("e2", "G1", "U_HIDDEN", now.AddMinutes(2), "被隱藏人的訊息2"));
+
+            // U_VISIBLE 的訊息（名稱比對符合且未被隱藏）
+            dbContext.GroupMessages.Add(TextMessage("e3", "G1", "U_VISIBLE", now.AddMinutes(3), "可見人員的訊息"));
+            await Task.CompletedTask;
+        });
+
+        var response = await _fixture.Client.GetFromJsonAsync<MessageSearchResponseDto>("/api/messages/search?q=小明");
+        var results = response?.Results;
+
+        Assert.NotNull(results);
+        var hit = Assert.Single(results!);
+        Assert.Equal("可見人員的訊息", hit.Snippet);
+    }
+
+    [Fact]
+    public async Task Search_HiddenMessages_DoNotConsumeQuota()
+    {
+        // 隱藏訊息不占用配額：造超過 50 則命中、其中前面幾則被隱藏，斷言回傳筆數仍是 50（不是 50 減掉被隱藏的）
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "機密",
+                ApplyToAllGroups = true
+            });
+
+            // 10 則較新的訊息包含機密（時間較新，會先被撈出但應被過濾，且不吃配額）
+            for (var i = 0; i < 10; i++)
+            {
+                dbContext.GroupMessages.Add(TextMessage($"hidden-{i}", "G1", "U1", now.AddMinutes(50 + i), $"含機密的配額測試訊息-{i}"));
+            }
+
+            // 55 則可見訊息（時間較舊）
+            for (var i = 0; i < 55; i++)
+            {
+                dbContext.GroupMessages.Add(TextMessage($"visible-{i}", "G1", "U1", now.AddMinutes(i), $"公開的配額測試訊息-{i}"));
+            }
+            await Task.CompletedTask;
+        });
+
+        var response = await _fixture.Client.GetFromJsonAsync<MessageSearchResponseDto>("/api/messages/search?q=配額測試");
+        var results = response?.Results;
+
+        Assert.NotNull(results);
+        Assert.Equal(50, results!.Count);
+        Assert.All(results, r =>
+        {
+            Assert.DoesNotContain("機密", r.Snippet);
+            Assert.Contains("公開的配額測試訊息", r.Snippet);
+        });
+    }
+
+    [Fact]
+    public async Task Search_EncryptionEnabled_HideRulesStillApply()
+    {
+        // 加密啟用時隱藏仍生效（沿用既有加密測試 fixture）
+        var key = Convert.ToBase64String(Enumerable.Range(0, 32).Select(i => (byte)i).ToArray());
+        using var encryptedFixture = new WebAppFactoryFixture(encryptionKey: key);
+
+        var now = DateTimeOffset.UtcNow;
+        await encryptedFixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "機密",
+                ApplyToAllGroups = true
+            });
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideUser,
+                UserId = "U_HIDDEN",
+                ApplyToAllGroups = true
+            });
+
+            dbContext.GroupMessages.Add(TextMessage("e1", "G1", "U1", now, "公開加密測試訊息"));
+            dbContext.GroupMessages.Add(TextMessage("e2", "G1", "U1", now.AddMinutes(1), "含機密加密測試訊息"));
+            dbContext.GroupMessages.Add(TextMessage("e3", "G1", "U_HIDDEN", now.AddMinutes(2), "隱藏人員加密測試訊息"));
+            await Task.CompletedTask;
+        });
+
+        var response = await encryptedFixture.Client.GetFromJsonAsync<MessageSearchResponseDto>("/api/messages/search?q=加密測試");
+        var results = response?.Results;
+
+        Assert.NotNull(results);
+        var hit = Assert.Single(results!);
+        Assert.Equal("公開加密測試訊息", hit.Snippet);
+    }
+
+    [Fact]
+    public async Task Search_ScopedHideRule_DoesNotAffectOtherGroupsSearchResults()
+    {
+        // 單一群組範圍的隱藏規則不影響其他群組的搜尋結果
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            var scopedRule = new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "機密",
+                ApplyToAllGroups = false
+            };
+            scopedRule.Groups.Add(new ViewerRuleGroup { GroupId = "G1" });
+            dbContext.ViewerRules.Add(scopedRule);
+
+            dbContext.GroupMessages.Add(TextMessage("e1", "G1", "U1", now, "G1跨群關鍵字機密"));
+            dbContext.GroupMessages.Add(TextMessage("e2", "G2", "U1", now, "G2跨群關鍵字機密"));
+            await Task.CompletedTask;
+        });
+
+        var response = await _fixture.Client.GetFromJsonAsync<MessageSearchResponseDto>("/api/messages/search?q=跨群關鍵字");
+        var results = response?.Results;
+
+        Assert.NotNull(results);
+        var hit = Assert.Single(results!);
+        Assert.Equal("G2", hit.GroupId);
+        Assert.Equal("G2跨群關鍵字機密", hit.Snippet);
+    }
 }

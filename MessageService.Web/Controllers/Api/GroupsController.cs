@@ -1,4 +1,5 @@
 using MessageService.Data;
+using MessageService.Models;
 using MessageService.Services;
 using MessageService.Web.Dtos;
 using MessageService.Web.Services;
@@ -21,7 +22,14 @@ public class GroupsController(
     // 不必真的數完一個很久沒看的群組累積的成千上萬則
     private const int UnreadCap = 100;
 
-    private record LastMessagePreview(long Id, string MessageType, string? Text, DateTimeOffset EventTimestamp);
+    private record LastMessagePreview(long Id, string MessageType, string? Text, DateTimeOffset EventTimestamp, string? UserId);
+
+    private record CandidateMessage(long Id, string? UserId, string MessageType, string? Text);
+
+    private static IEnumerable<CandidateMessage> FilterVisible(
+        IEnumerable<CandidateMessage> candidates, IMaskingRuleSet maskingRules, string groupId) =>
+        candidates.Where(c => !maskingRules.ShouldHideUser(groupId, c.UserId) &&
+                              !maskingRules.ShouldHideText(groupId, c.Text));
 
     // 這支不是側欄用的：不帶已讀基準，回傳的 UnreadCount 一律為 0。
     // 呼叫端是設定頁（wwwroot/js/settings.js，只要群組清單）、健康檢查與 IP 白名單相關測試。
@@ -212,6 +220,9 @@ public class GroupsController(
             return Ok(Array.Empty<GroupDto>());
         }
 
+        // 側欄預覽跟訊息串一樣要套遮蔽與隱藏規則，一次請求只載入一次快照供未讀數與預覽共用
+        var maskingRules = await maskingService.LoadRulesAsync(cancellationToken);
+
         // 已讀基準：每個瀏覽器自己記在 localStorage，由 POST body 帶上來。
         // 未讀數＝該群組 Id 大於基準的訊息數（上限 UnreadCap）。沒帶基準的群組視為全部已讀（0），
         // 避免第一次開啟就整排 99+。只對「有 baseline 且確實有新訊息」的群組才查——
@@ -223,10 +234,33 @@ public class GroupsController(
             {
                 continue;
             }
-            unreadByGroup[g.GroupId] = await dbContext.GroupMessages
-                .Where(m => m.GroupId == g.GroupId && m.Id > baseline)
-                .Take(UnreadCap)
-                .CountAsync(cancellationToken);
+
+            if (!maskingRules.HasHideRules(g.GroupId))
+            {
+                unreadByGroup[g.GroupId] = await dbContext.GroupMessages
+                    .Where(m => m.GroupId == g.GroupId && m.Id > baseline)
+                    .Take(UnreadCap)
+                    .CountAsync(cancellationToken);
+            }
+            else
+            {
+                var hiddenUserIds = maskingRules.GetHiddenUserIds(g.GroupId);
+                IQueryable<GroupMessage> unreadQuery = dbContext.GroupMessages
+                    .Where(m => m.GroupId == g.GroupId && m.Id > baseline);
+
+                if (hiddenUserIds.Count > 0)
+                {
+                    unreadQuery = unreadQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
+                }
+
+                var candidates = await unreadQuery
+                    .OrderBy(m => m.Id)
+                    .Take(UnreadCap)
+                    .Select(m => new CandidateMessage(m.Id, m.UserId, m.MessageType, m.Text))
+                    .ToListAsync(cancellationToken);
+
+                unreadByGroup[g.GroupId] = FilterVisible(candidates, maskingRules, g.GroupId).Count();
+            }
         }
 
         // 最後訊息預覽：批次用 Id IN(...) 撈——latestIds 天生每群組只有一個值，用 GroupId
@@ -235,10 +269,10 @@ public class GroupsController(
         var latestIds = groups.Select(g => g.LastMessageId).ToList();
         var lastMessageRows = await dbContext.GroupMessages
             .Where(m => latestIds.Contains(m.Id))
-            .Select(m => new { m.GroupId, m.Id, m.MessageType, m.Text, m.EventTimestamp })
+            .Select(m => new { m.GroupId, m.Id, m.MessageType, m.Text, m.EventTimestamp, m.UserId })
             .ToListAsync(cancellationToken);
         var lastMessages = lastMessageRows.ToDictionary(
-            m => m.GroupId, m => new LastMessagePreview(m.Id, m.MessageType, m.Text, m.EventTimestamp));
+            m => m.GroupId, m => new LastMessagePreview(m.Id, m.MessageType, m.Text, m.EventTimestamp, m.UserId));
 
         var groupIds = groups.Select(g => g.GroupId).ToList();
         var memberCounts = await dbContext.GroupMembers
@@ -246,9 +280,6 @@ public class GroupsController(
             .GroupBy(m => m.GroupId)
             .Select(g => new { GroupId = g.Key, Count = g.Count() })
             .ToDictionaryAsync(x => x.GroupId, x => x.Count, cancellationToken);
-
-        // 側欄預覽跟訊息串一樣要套遮蔽規則，不然關鍵字遮蔽會在側欄上被繞過
-        var maskingRules = await maskingService.LoadRulesAsync(cancellationToken);
 
         var result = new List<GroupDto>();
         foreach (var g in groups)
@@ -266,7 +297,42 @@ public class GroupsController(
                 lastMessage = recovered;
             }
 
-            var preview = MessagePreviewFormatter.Format(lastMessage.MessageType, lastMessage.Text, maskingRules, g.GroupId);
+            string? preview;
+            if (!maskingRules.HasHideRules(g.GroupId))
+            {
+                preview = MessagePreviewFormatter.Format(lastMessage.MessageType, lastMessage.Text, maskingRules, g.GroupId);
+            }
+            else
+            {
+                var lastCandidate = new CandidateMessage(lastMessage.Id, lastMessage.UserId, lastMessage.MessageType, lastMessage.Text);
+                var isVisible = FilterVisible([lastCandidate], maskingRules, g.GroupId).Any();
+                if (isVisible)
+                {
+                    preview = MessagePreviewFormatter.Format(lastMessage.MessageType, lastMessage.Text, maskingRules, g.GroupId);
+                }
+                else
+                {
+                    var hiddenUserIds = maskingRules.GetHiddenUserIds(g.GroupId);
+                    IQueryable<GroupMessage> fallbackQuery = dbContext.GroupMessages
+                        .Where(m => m.GroupId == g.GroupId && m.Id < lastMessage.Id);
+
+                    if (hiddenUserIds.Count > 0)
+                    {
+                        fallbackQuery = fallbackQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
+                    }
+
+                    var fallbackCandidates = await fallbackQuery
+                        .OrderByDescending(m => m.Id)
+                        .Take(20)
+                        .Select(m => new CandidateMessage(m.Id, m.UserId, m.MessageType, m.Text))
+                        .ToListAsync(cancellationToken);
+
+                    var firstVisible = FilterVisible(fallbackCandidates, maskingRules, g.GroupId).FirstOrDefault();
+                    preview = firstVisible is not null
+                        ? MessagePreviewFormatter.Format(firstVisible.MessageType, firstVisible.Text, maskingRules, g.GroupId)
+                        : string.Empty;
+                }
+            }
 
             // 成員數優先採用 LINE API 回傳的真實群組人數（Groups.MemberCount）；
             // 若尚未抓取或抓取失敗（為 null），則回退為已快取的發言成員數量（GroupMembers COUNT）。
@@ -294,11 +360,11 @@ public class GroupsController(
         var actualRow = await dbContext.GroupMessages
             .Where(m => m.GroupId == groupId)
             .OrderByDescending(m => m.Id)
-            .Select(m => new { m.Id, m.MessageType, m.Text, m.EventTimestamp })
+            .Select(m => new { m.Id, m.MessageType, m.Text, m.EventTimestamp, m.UserId })
             .FirstOrDefaultAsync(cancellationToken);
         var actual = actualRow is null
             ? null
-            : new LastMessagePreview(actualRow.Id, actualRow.MessageType, actualRow.Text, actualRow.EventTimestamp);
+            : new LastMessagePreview(actualRow.Id, actualRow.MessageType, actualRow.Text, actualRow.EventTimestamp, actualRow.UserId);
 
         var group = await dbContext.Groups.FindAsync([groupId], cancellationToken);
         if (actual is null)

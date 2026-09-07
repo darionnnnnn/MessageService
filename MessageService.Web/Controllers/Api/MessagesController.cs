@@ -408,6 +408,11 @@ public class MessagesController(
         var nameMatchedKeys = new List<(string GroupId, string UserId)>();
         foreach (var member in members)
         {
+            if (maskingRules.ShouldHideUser(member.GroupId, member.UserId))
+            {
+                continue;
+            }
+
             string displayName;
             if (maskingRules.RequiresAnonymousIdentity)
             {
@@ -440,6 +445,15 @@ public class MessagesController(
         }
 
         IQueryable<GroupMessage> textQuery = baseQuery.Where(m => m.MessageType == "text" && m.Text != null);
+        if (groupId is not null)
+        {
+            var hiddenUserIds = maskingRules.GetHiddenUserIds(groupId);
+            if (hiddenUserIds.Count > 0)
+            {
+                textQuery = textQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
+            }
+        }
+
         if (encryptionOptions.Value.Enabled)
         {
             // 密文沒辦法用 LIKE 做子字串比對，只能撈回來解密後在記憶體比對——所以除了天數視窗
@@ -473,12 +487,18 @@ public class MessagesController(
         var merged = new Dictionary<long, (string GroupId, string? UserId, string MessageType, string? Text, DateTimeOffset EventTimestamp)>();
 
         // textCandidates 已經照 Id（＝到達順序）由新到舊排好，依序取前 SearchQuotaPerCategory 筆
-        // 複驗通過的，就是最近的配額筆數，不必額外排序
+        // 複驗通過的，就是最近的配額筆數，不必額外排序；先濾掉被隱藏的，避免占用配額
         foreach (var row in textCandidates)
         {
             if (merged.Count >= SearchQuotaPerCategory)
             {
                 break;
+            }
+
+            if (maskingRules.ShouldHideUser(row.GroupId, row.UserId) ||
+                maskingRules.ShouldHideText(row.GroupId, row.Text))
+            {
+                continue;
             }
 
             // 遮蔽後複驗：被關鍵字規則遮掉的詞（例如「密碼」）搜不到，摘要也只會顯示遮蔽後的文字
@@ -507,8 +527,12 @@ public class MessagesController(
             }
 
             // 多個成員符合姓名比對時，候選是分別各撈一批再合併的，要重新依時間排序才能正確
-            // 取出「整體最近」的配額筆數，不是每個成員各自取到配額
-            foreach (var row in nameCandidates.OrderByDescending(r => r.EventTimestamp).Take(SearchQuotaPerCategory))
+            // 取出「整體最近」的配額筆數，不是每個成員各自取到配額。
+            // 配額套用前先濾掉被隱藏的訊息，避免占用配額
+            foreach (var row in nameCandidates
+                .Where(r => !maskingRules.ShouldHideUser(r.GroupId, r.UserId) && !maskingRules.ShouldHideText(r.GroupId, r.Text))
+                .OrderByDescending(r => r.EventTimestamp)
+                .Take(SearchQuotaPerCategory))
             {
                 merged.TryAdd(row.Id, (row.GroupId, row.UserId, row.MessageType, row.Text, row.EventTimestamp));
             }
