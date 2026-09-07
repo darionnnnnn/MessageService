@@ -744,4 +744,432 @@ public class MessagesControllerTests : IDisposable
         Assert.True(msgU1.ProfileResolved);
         Assert.True(msgU2.ProfileResolved);
     }
+
+    // ==========================================
+    // B1: 隱藏規則與游標契約
+    // ==========================================
+
+    [Fact]
+    public async Task GetMessages_HideKeyword_MatchesSubstring_ExcludesMatchingMessages()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "機密",
+                ApplyToAllGroups = true
+            });
+            dbContext.GroupMessages.Add(TextMessage("e1", "U1", now.AddMinutes(1), "這是公開訊息"));
+            dbContext.GroupMessages.Add(TextMessage("e2", "U1", now.AddMinutes(2), "含有機密內容不要看"));
+            dbContext.GroupMessages.Add(TextMessage("e3", "U1", now.AddMinutes(3), "另一則普通訊息"));
+            await Task.CompletedTask;
+        });
+
+        var page = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>($"/api/groups/{GroupId}/messages?days=3");
+
+        Assert.NotNull(page);
+        Assert.Equal(2, page!.Messages.Count);
+        Assert.DoesNotContain(page.Messages, m => m.Text != null && m.Text.Contains("機密"));
+        Assert.Contains(page.Messages, m => m.Text == "這是公開訊息");
+        Assert.Contains(page.Messages, m => m.Text == "另一則普通訊息");
+    }
+
+    [Fact]
+    public async Task GetMessages_HideUser_GlobalAndScoped_ExcludesUserMessages()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideUser,
+                UserId = "U_GLOBAL",
+                ApplyToAllGroups = true
+            });
+            var scopedRule = new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideUser,
+                UserId = "U_LOCAL",
+                ApplyToAllGroups = false
+            };
+            scopedRule.Groups.Add(new ViewerRuleGroup { GroupId = GroupId });
+            dbContext.ViewerRules.Add(scopedRule);
+
+            dbContext.GroupMessages.Add(TextMessage("e1", "U_NORMAL", now.AddMinutes(1), "正常發言"));
+            dbContext.GroupMessages.Add(TextMessage("e2", "U_GLOBAL", now.AddMinutes(2), "全域隱藏人員的訊息"));
+            dbContext.GroupMessages.Add(TextMessage("e3", "U_LOCAL", now.AddMinutes(3), "單一群組隱藏人員的訊息"));
+            await Task.CompletedTask;
+        });
+
+        var page = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>($"/api/groups/{GroupId}/messages?days=3");
+
+        Assert.NotNull(page);
+        var msg = Assert.Single(page!.Messages);
+        Assert.Equal("U_NORMAL", msg.UserId);
+        Assert.Equal("正常發言", msg.Text);
+    }
+
+    [Fact]
+    public async Task GetMessages_GroupScopedHideRule_DoesNotAffectOtherGroups()
+    {
+        var now = DateTimeOffset.UtcNow;
+        const string otherGroupId = "G_OTHER";
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            var userRule = new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideUser,
+                UserId = "U_LOCAL",
+                ApplyToAllGroups = false
+            };
+            userRule.Groups.Add(new ViewerRuleGroup { GroupId = GroupId });
+            dbContext.ViewerRules.Add(userRule);
+
+            var keywordRule = new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "群組限定關鍵字",
+                ApplyToAllGroups = false
+            };
+            keywordRule.Groups.Add(new ViewerRuleGroup { GroupId = GroupId });
+            dbContext.ViewerRules.Add(keywordRule);
+
+            // 在 G_OTHER 群組發訊息（包含相同人員與相同關鍵字）
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e1",
+                LineMessageId = "m1",
+                GroupId = otherGroupId,
+                UserId = "U_LOCAL",
+                MessageType = "text",
+                Text = "包含群組限定關鍵字但在其他群組",
+                EventTimestamp = now.AddMinutes(1),
+                ReceivedAt = now.AddMinutes(1)
+            });
+            await Task.CompletedTask;
+        });
+
+        var page = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>($"/api/groups/{otherGroupId}/messages?days=3");
+
+        Assert.NotNull(page);
+        var msg = Assert.Single(page!.Messages);
+        Assert.Equal("U_LOCAL", msg.UserId);
+        Assert.Equal("包含群組限定關鍵字但在其他群組", msg.Text);
+    }
+
+    [Fact]
+    public async Task GetMessages_NonTextMessages_NotAffectedByKeywordRules_ButAffectedByUserRules()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "keyword",
+                ApplyToAllGroups = true
+            });
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideUser,
+                UserId = "U_HIDDEN",
+                ApplyToAllGroups = true
+            });
+
+            // 貼圖訊息（Text 為 null）
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e1",
+                LineMessageId = "m1",
+                GroupId = GroupId,
+                UserId = "U_NORMAL",
+                MessageType = "sticker",
+                StickerId = "stk-1",
+                EventTimestamp = now.AddMinutes(1),
+                ReceivedAt = now.AddMinutes(1)
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e2",
+                LineMessageId = "m2",
+                GroupId = GroupId,
+                UserId = "U_HIDDEN",
+                MessageType = "sticker",
+                StickerId = "stk-2",
+                EventTimestamp = now.AddMinutes(2),
+                ReceivedAt = now.AddMinutes(2)
+            });
+            dbContext.GroupMessages.Add(TextMessage("e3", "U_NORMAL", now.AddMinutes(3), "text with keyword"));
+            await Task.CompletedTask;
+        });
+
+        var page = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>($"/api/groups/{GroupId}/messages?days=3");
+
+        Assert.NotNull(page);
+        var msg = Assert.Single(page!.Messages);
+        Assert.Equal("sticker", msg.MessageType);
+        Assert.Equal("stk-1", msg.StickerId);
+        Assert.Equal("U_NORMAL", msg.UserId);
+    }
+
+    [Fact]
+    public async Task GetMessages_EncryptionEnabled_KeywordHideStillEffective()
+    {
+        const string key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        using var encFixture = new WebAppFactoryFixture(encryptionKey: key);
+        var now = DateTimeOffset.UtcNow;
+
+        await encFixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "密碼",
+                ApplyToAllGroups = true
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e1",
+                LineMessageId = "m1",
+                GroupId = GroupId,
+                UserId = "U1",
+                MessageType = "text",
+                Text = "我的密碼是1234",
+                EventTimestamp = now.AddMinutes(1),
+                ReceivedAt = now.AddMinutes(1)
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e2",
+                LineMessageId = "m2",
+                GroupId = GroupId,
+                UserId = "U1",
+                MessageType = "text",
+                Text = "公開的問候訊息",
+                EventTimestamp = now.AddMinutes(2),
+                ReceivedAt = now.AddMinutes(2)
+            });
+            await Task.CompletedTask;
+        });
+
+        var page = await encFixture.Client.GetFromJsonAsync<MessagesPageDto>($"/api/groups/{GroupId}/messages?days=3");
+
+        Assert.NotNull(page);
+        var msg = Assert.Single(page!.Messages);
+        Assert.Equal("公開的問候訊息", msg.Text);
+    }
+
+    [Fact]
+    public async Task GetMessages_AfterId_ReturnsLatestId()
+    {
+        var now = DateTimeOffset.UtcNow;
+        long firstId = 0;
+        long secondId = 0;
+        long thirdId = 0;
+
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            var msg1 = TextMessage("e1", "U1", now.AddMinutes(1), "msg-1");
+            var msg2 = TextMessage("e2", "U1", now.AddMinutes(2), "msg-2");
+            var msg3 = TextMessage("e3", "U1", now.AddMinutes(3), "msg-3");
+            dbContext.GroupMessages.AddRange(msg1, msg2, msg3);
+            await dbContext.SaveChangesAsync();
+            firstId = msg1.Id;
+            secondId = msg2.Id;
+            thirdId = msg3.Id;
+        });
+
+        var page = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>($"/api/groups/{GroupId}/messages?afterId={firstId}");
+
+        Assert.NotNull(page);
+        Assert.Equal(2, page!.Messages.Count);
+        Assert.Equal(thirdId, page.LatestId);
+        Assert.Equal(secondId, page.OldestId);
+    }
+
+    [Fact]
+    public async Task GetMessages_OldestId_ReflectsUnfilteredSetMinimumId()
+    {
+        var now = DateTimeOffset.UtcNow;
+        long oldestHiddenId = 0;
+        long visibleId = 0;
+
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "hide-me",
+                ApplyToAllGroups = true
+            });
+
+            var msg1 = TextMessage("e1", "U1", now.AddMinutes(1), "hide-me-1");
+            var msg2 = TextMessage("e2", "U1", now.AddMinutes(2), "hide-me-2");
+            var msg3 = TextMessage("e3", "U1", now.AddMinutes(3), "visible-message");
+            dbContext.GroupMessages.AddRange(msg1, msg2, msg3);
+            await dbContext.SaveChangesAsync();
+            oldestHiddenId = msg1.Id;
+            visibleId = msg3.Id;
+        });
+
+        var page = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>($"/api/groups/{GroupId}/messages?days=3");
+
+        Assert.NotNull(page);
+        var visibleMsg = Assert.Single(page!.Messages);
+        Assert.Equal(visibleId, visibleMsg.Id);
+        // OldestId 必須是未過濾集合的最小 Id（即被隱藏的 msg1），而非第一則可見訊息的 Id
+        Assert.Equal(oldestHiddenId, page.OldestId);
+        Assert.Equal(visibleId, page.LatestId);
+    }
+
+    [Fact]
+    public async Task GetMessages_BeforeId_AllMessagesInPageFiltered_RefetchesUntilVisible()
+    {
+        var now = DateTimeOffset.UtcNow;
+        long cursorId = 0;
+        long visibleOlderId = 0;
+
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "filter-me",
+                ApplyToAllGroups = true
+            });
+
+            // 很久以前的明文可見訊息
+            var visibleOlder = TextMessage("e1", "U1", now.AddDays(-10), "visible-older");
+            // 緊鄰游標的兩則訊息（全部命中隱藏關鍵字）
+            var hidden1 = TextMessage("e2", "U1", now.AddDays(-2), "filter-me-1");
+            var hidden2 = TextMessage("e3", "U1", now.AddDays(-1), "filter-me-2");
+            var cursor = TextMessage("e4", "U1", now, "cursor");
+
+            dbContext.GroupMessages.AddRange(visibleOlder, hidden1, hidden2, cursor);
+            await dbContext.SaveChangesAsync();
+            cursorId = cursor.Id;
+            visibleOlderId = visibleOlder.Id;
+        });
+
+        // 查詢 beforeId={cursorId}，第一頁（hidden1, hidden2）全部被隱藏，但還有更早的 visibleOlder，
+        // 應自動續撈並在同一次請求內回傳 visibleOlder
+        var page = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>(
+            $"/api/groups/{GroupId}/messages?beforeId={cursorId}&days=3");
+
+        Assert.NotNull(page);
+        var msg = Assert.Single(page!.Messages);
+        Assert.Equal(visibleOlderId, msg.Id);
+        Assert.Equal("visible-older", msg.Text);
+        Assert.Equal(visibleOlderId, page.OldestId);
+    }
+
+    [Fact]
+    public async Task GetMessages_RefetchLimit_EntireGroupHidden_StopsAfter5IterationsAndReturnsEmpty()
+    {
+        var now = DateTimeOffset.UtcNow;
+        long cursorId = 0;
+
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "hidden-content",
+                ApplyToAllGroups = true
+            });
+
+            // 建立 7 個不同時間點的訊息（彼此間隔超過天數視窗，觸發 nextOlder 跨窗），全部含隱藏關鍵字
+            for (var i = 7; i >= 1; i--)
+            {
+                dbContext.GroupMessages.Add(TextMessage($"e{i}", "U1", now.AddDays(-i * 5), $"hidden-content-{i}"));
+            }
+
+            var cursor = TextMessage("e-cursor", "U1", now, "cursor");
+            dbContext.GroupMessages.Add(cursor);
+            await dbContext.SaveChangesAsync();
+            cursorId = cursor.Id;
+        });
+
+        // 當群組訊息全部被隱藏時，續撈最多 5 次後停止，正常回傳空訊息而不超時
+        var page = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>(
+            $"/api/groups/{GroupId}/messages?beforeId={cursorId}&days=3");
+
+        Assert.NotNull(page);
+        Assert.Empty(page!.Messages);
+        Assert.NotNull(page.OldestId);
+    }
+
+    [Fact]
+    public async Task GetMessages_Truncated_DeterminedByUnfilteredSet()
+    {
+        var now = DateTimeOffset.UtcNow;
+
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "hide-batch",
+                ApplyToAllGroups = true
+            });
+
+            // 產生 501 則訊息（超過 MessageWindowLimit = 500）
+            // 其中前 50 筆含隱藏關鍵字
+            var messages = Enumerable.Range(1, 501)
+                .Select(i => TextMessage(
+                    $"trunc-{i}",
+                    "U1",
+                    now.AddMinutes(i),
+                    i <= 50 ? $"hide-batch-{i}" : $"normal-{i}"))
+                .ToList();
+
+            dbContext.GroupMessages.AddRange(messages);
+            await dbContext.SaveChangesAsync();
+        });
+
+        var page = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>($"/api/groups/{GroupId}/messages?days=3");
+
+        Assert.NotNull(page);
+        // Truncated 依未過濾集合判定：DB 撈出超過 500 筆即為 true
+        Assert.True(page!.Truncated);
+    }
+
+    [Fact]
+    public async Task GetMessages_AroundId_AnchorMessageHidden_Returns404()
+    {
+        var now = DateTimeOffset.UtcNow;
+        long hiddenByKeywordId = 0;
+        long hiddenByUserId = 0;
+
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "secret-anchor",
+                ApplyToAllGroups = true
+            });
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideUser,
+                UserId = "U_HIDDEN_ANCHOR",
+                ApplyToAllGroups = true
+            });
+
+            var msgKeyword = TextMessage("e1", "U1", now.AddMinutes(1), "secret-anchor-msg");
+            var msgUser = TextMessage("e2", "U_HIDDEN_ANCHOR", now.AddMinutes(2), "msg-by-hidden-user");
+            dbContext.GroupMessages.AddRange(msgKeyword, msgUser);
+            await dbContext.SaveChangesAsync();
+            hiddenByKeywordId = msgKeyword.Id;
+            hiddenByUserId = msgUser.Id;
+        });
+
+        var keywordResp = await _fixture.Client.GetAsync($"/api/groups/{GroupId}/messages?aroundId={hiddenByKeywordId}");
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, keywordResp.StatusCode);
+
+        var userResp = await _fixture.Client.GetAsync($"/api/groups/{GroupId}/messages?aroundId={hiddenByUserId}");
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, userResp.StatusCode);
+    }
 }

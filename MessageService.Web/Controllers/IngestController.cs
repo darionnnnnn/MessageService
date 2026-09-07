@@ -231,7 +231,7 @@ public class IngestController(
         // 那樣「金鑰指紋不一致」的比對就永遠測不出來
         await heartbeatStore.UpsertAsync(
             request.Role, request.MachineName,
-            new HeartbeatReport(request.OutboxPending, request.OutboxOldestAgeSeconds),
+            new HeartbeatReport(request.OutboxPending, request.OutboxOldestAgeSeconds, request.ProxyReachable, request.ProxyProcessStartedAt),
             encryptionKeyFingerprint: null, channel: HeartbeatChannel.Push, cancellationToken);
 
         // 標記「推送通道還活著」——EdgePullService 靠這個決定要不要接手輪詢。

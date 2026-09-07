@@ -5,10 +5,16 @@
     // 側欄（新群組/預覽/排序）不需要跟訊息輪詢一樣即時，且 /api/groups 一次要跑好幾個查詢，
     // 沒必要用同一個頻率打
     const GROUP_POLL_INTERVAL_MS = 10000;
-    // 尚未解析成員（名稱與頭貼）的就地更新輪詢間隔
-    const MEMBER_POLL_INTERVAL_MS = 30000;
-    // 同一個成員最多試這麼多輪就放棄（30 秒 × 10 ＝ 5 分鐘），避免解析不到的人被無限期輪詢
+    // 尚未解析的名稱／頭貼（成員與群組本身）跟著 3 秒的訊息輪詢一起查，不另開計時器。
+    // 剛進一個新群組時後端多半正在背景抓名稱，前幾輪查得密一點，畫面上的 Id 才會很快換成名字；
+    // 之後降頻，避免「本來就解析不到的對象」長期每 3 秒打一次 API
+    const PROFILE_FAST_POLL_ROUNDS = 5;
+    // 降頻後每幾輪訊息輪詢查一次（10 × 3 秒 ＝ 30 秒）
+    const PROFILE_SLOW_POLL_EVERY = 10;
+    // 同一個成員最多試這麼多輪就放棄，避免解析不到的人被無限期輪詢
     const MEMBER_RESOLVE_MAX_ATTEMPTS = 10;
+    // 目前群組的名稱／頭貼最多試這麼多輪就放棄，語意同上
+    const GROUP_RESOLVE_MAX_ATTEMPTS = 10;
     const NEAR_BOTTOM_THRESHOLD_PX = 80;
     const NEAR_TOP_THRESHOLD_PX = 40;
     const INITIAL_DAYS = 3;
@@ -78,12 +84,23 @@
         sidebarWidth: 320,
         fullscreen: false,
         pendingDeleteModalHide: false,
+        pendingHideUserModalHide: false,
+        // 合併列的接續狀態：尾端那一組先不結算，下一批進來要能接上去（見 rules.js 的 tail）
+        appendTail: null,
+        trailingPendingCount: 0,
+        mergedModalFocusId: null,
         // 進入全螢幕前手機版是否已在對話面板，離開時據此還原 mobile-chat-open
         hadMobileChatOpenBeforeFullscreen: false,
         pendingContentIds: new Set(),
         pendingMemberIds: new Set(),
         memberResolveAttempts: new Map(),
         memberPolling: false,
+        // 名稱／頭貼解析輪詢的節奏：tick 是訊息輪詢的計數，round 是實際查過幾輪。
+        // 兩者在沒有待解析對象時歸零，下次進到新群組才會重新從密集節奏開始
+        profilePollTick: 0,
+        profilePollRound: 0,
+        groupResolveAttempts: 0,
+        groupProfilePolling: false,
         chatHeaderData: null,
         lastAppendedDateKey: null,
         lastAppendedSenderId: null,
@@ -98,7 +115,8 @@
         // 跟 requestToken 分開算——切群組不該讓正在飛的搜尋請求作廢，反之亦然
         searchRequestToken: 0,
         initialEmpty: false,
-        highlightRules: { keywords: [], users: [] },
+        // 全站規則（資料庫）與本機規則（localStorage）合併後的生效集合，形狀見 rules.js
+        rules: [],
         // 高亮重掃時要對回訊息資料，但只需要這兩個欄位——存整包訊息物件會讓長時間停在
         // 同一個群組的工作階段一直長大（輪詢每 3 秒往裡面塞）
         messagesCache: new Map(),
@@ -392,69 +410,31 @@
 
     // === 訊息高亮規則與選單 ===
 
-    async function loadHighlightRules() {
+    // 規則的判定邏輯集中在 rules.js（同一份也給 Node 測試用），這裡只負責載入與接線
+    const rulesApi = window.messageServiceRules;
+
+    // 生效規則＝全站規則（資料庫）與本機規則（localStorage）的聯集。
+    // 全站載入失敗時本機規則仍要生效——那些是使用者在這台機器上設的，
+    // 沒有理由因為伺服器暫時有問題就一起失效
+    async function loadRules() {
+        const localRules = rulesApi.loadLocalRules(localStorage, (msg, err) => console.warn(msg, err));
+        let globalRules = [];
         try {
-            const rules = await fetchJson('api/settings/highlight-rules');
-            state.highlightRules = {
-                keywords: Array.isArray(rules?.keywords) ? rules.keywords : [],
-                users: Array.isArray(rules?.users) ? rules.users : []
-            };
+            globalRules = await fetchJson('api/settings/rules');
         } catch (err) {
-            state.highlightRules = { keywords: [], users: [] };
-            console.warn('載入訊息高亮規則失敗：', err);
+            console.warn('載入全站規則失敗，本輪只套用本機規則：', err);
         }
+        state.rules = rulesApi.mergeRules(globalRules, localRules);
     }
 
-    // 取得訊息命中高亮規則的所有關鍵字（去重、依長度由長到短排序，避免短關鍵字先切斷長關鍵字）
+    // 命中判定全部委由 rules.js（本機規則與全站規則在 state.rules 裡已經合併過），
+    // 這裡只補上「目前群組」這個上下文
     function matchedHighlightKeywords(message) {
-        if (!message || typeof message.text !== 'string' || message.text.length === 0) {
-            return [];
-        }
-        const keywords = state.highlightRules?.keywords;
-        if (!Array.isArray(keywords) || keywords.length === 0) {
-            return [];
-        }
-
-        const textLower = message.text.toLowerCase();
-        const currentGroupId = state.groupId;
-        const matched = new Set();
-
-        for (const kwRule of keywords) {
-            if (!kwRule || !kwRule.keyword) {
-                continue;
-            }
-            const matchScope = kwRule.applyToAllGroups === true ||
-                (Array.isArray(kwRule.groupIds) && currentGroupId && kwRule.groupIds.includes(currentGroupId));
-            if (matchScope && textLower.includes(kwRule.keyword.toLowerCase())) {
-                matched.add(kwRule.keyword);
-            }
-        }
-
-        return Array.from(matched).sort((a, b) => b.length - a.length);
+        return rulesApi.matchedKeywords(state.rules, 'HighlightKeyword', message, state.groupId);
     }
 
     function isHighlighted(message) {
-        if (!message) {
-            return false;
-        }
-        if (matchedHighlightKeywords(message).length > 0) {
-            return true;
-        }
-
-        // 人員命中判定：message.userId 非空時比對
-        const users = state.highlightRules?.users;
-        if (Array.isArray(users) && users.length > 0 && message.userId) {
-            const currentGroupId = state.groupId;
-            for (const userRule of users) {
-                if (userRule && userRule.userId === message.userId) {
-                    if (userRule.groupId === null || userRule.groupId === currentGroupId) {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        return false;
+        return rulesApi.isHighlighted(state.rules, message, state.groupId);
     }
 
     function refreshHighlightClasses() {
@@ -473,6 +453,25 @@
                 bubble.classList.toggle('highlighted', isHighlighted(message));
             }
         }
+
+        // 合併列沒有 .bubble，也不只對應一則訊息：任一成員命中就整列發光
+        for (const merged of els.messageList.querySelectorAll('.merged-row')) {
+            const ids = (merged.dataset.messageIds || '').split(',').map(Number);
+            const anyHit = ids.some(id => {
+                const message = state.messagesCache.get(id);
+                return message ? isHighlighted(message) : false;
+            });
+            merged.classList.toggle('highlighted', anyHit);
+        }
+    }
+
+    // 找出某人在指定範圍下的高亮規則（可能同時有全站與本機各一條）。
+    // groupId 傳 null 代表「全部群組」那一條
+    function findUserHighlightRules(userId, groupId) {
+        return state.rules.filter(r =>
+            r.kind === 'HighlightUser'
+            && r.userId === userId
+            && (groupId === null ? r.applyToAllGroups : !r.applyToAllGroups && r.groupIds.includes(groupId)));
     }
 
     function showAvatarContextMenu(anchorEvent, message) {
@@ -480,20 +479,20 @@
             return;
         }
 
-        const userRules = state.highlightRules?.users || [];
-        const allGroupRule = userRules.find(r => r.userId === message.userId && r.groupId === null);
-        const currentGroupRule = state.groupId
-            ? userRules.find(r => r.userId === message.userId && r.groupId === state.groupId)
-            : null;
+        const allGroupRules = findUserHighlightRules(message.userId, null);
+        const currentGroupRules = state.groupId
+            ? findUserHighlightRules(message.userId, state.groupId)
+            : [];
 
         const items = [];
 
-        // 全部群組項目
-        if (allGroupRule) {
+        // 選單只問範圍，不問要存到全站還是本機——儲存位置由設定頁的偏好決定，
+        // 每次右鍵都要多選一次會讓這個「快速加入」的入口變得不快
+        if (allGroupRules.length > 0) {
             items.push({
                 label: '取消高亮（全部群組）',
                 danger: false,
-                onSelect: () => removeHighlightUser(allGroupRule.id, 'all')
+                onSelect: () => removeHighlightUserRules(allGroupRules, 'all')
             });
         } else {
             items.push({
@@ -503,13 +502,12 @@
             });
         }
 
-        // 目前群組項目（有目前群組時才顯示）
         if (state.groupId) {
-            if (currentGroupRule) {
+            if (currentGroupRules.length > 0) {
                 items.push({
                     label: '取消高亮（目前群組）',
                     danger: false,
-                    onSelect: () => removeHighlightUser(currentGroupRule.id, 'current')
+                    onSelect: () => removeHighlightUserRules(currentGroupRules, 'current')
                 });
             } else {
                 items.push({
@@ -520,58 +518,194 @@
             }
         }
 
+        // 隱藏此人只提供「全部群組」一種範圍：被隱藏的人訊息會從畫面消失，右鍵選單也跟著消失，
+        // 逐群組隱藏會讓「我到底在哪些群組隱藏過誰」變得無從得知。要細緻控制請到設定頁
+        const hideRules = state.rules.filter(r =>
+            r.kind === 'HideUser' && r.userId === message.userId && r.applyToAllGroups);
+        if (hideRules.length > 0) {
+            items.push({
+                label: '取消隱藏此人',
+                danger: false,
+                onSelect: () => removeHideUserRules(hideRules)
+            });
+        } else {
+            items.push({
+                label: '隱藏此人（全部群組）',
+                danger: true,
+                onSelect: () => openHideUserModal(message)
+            });
+        }
+
         showContextMenu(anchorEvent, items);
     }
 
-    async function addHighlightUser(userId, groupId) {
+    function openHideUserModal(message) {
+        els.hideUserModalP1.textContent = `即將隱藏「${message.displayName}」在所有群組的訊息。`;
+        els.hideUserConfirmBtn.disabled = false;
+        els.hideUserCancelBtn.disabled = false;
+        els.hideUserCloseBtn.disabled = false;
+        els.hideUserConfirmBtn.onclick = () => executeHideUser(message.userId);
+
+        state.pendingHideUserModalHide = false;
+        bootstrap.Modal.getOrCreateInstance(els.hideUserModal, {
+            backdrop: 'static',
+            keyboard: false
+        }).show();
+    }
+
+    function hideHideUserModal() {
+        const instance = bootstrap.Modal.getInstance(els.hideUserModal);
+        if (!instance) {
+            return;
+        }
+        state.pendingHideUserModalHide = true;
+        instance.hide();
+    }
+
+    async function executeHideUser(userId) {
+        els.hideUserConfirmBtn.disabled = true;
+        els.hideUserConfirmBtn.textContent = '處理中…';
+        els.hideUserCancelBtn.disabled = true;
+        els.hideUserCloseBtn.disabled = true;
+
         try {
-            const response = await fetch('api/settings/highlight-users', {
+            const response = await fetch('api/settings/rules', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ userId, groupId })
+                body: JSON.stringify({
+                    kind: 'HideUser',
+                    userId,
+                    applyToAllGroups: true,
+                    groupIds: []
+                })
+            });
+            if (!response.ok) {
+                showToast('操作失敗，請稍後再試', true);
+                return;
+            }
+            // 隱藏會改變後端回傳的內容（未讀、預覽、搜尋都跟著變），整個視窗重載最單純
+            await loadRules();
+            hideHideUserModal();
+            showToast('已隱藏此人的訊息');
+            if (state.groupId) {
+                selectGroup(state.groupId);
+            }
+            pollGroups();
+        } catch {
+            showToast('操作失敗，請稍後再試', true);
+        } finally {
+            els.hideUserConfirmBtn.textContent = '確定隱藏';
+        }
+    }
+
+    async function removeHideUserRules(rules) {
+        let allRemoved = true;
+        for (const rule of rules) {
+            try {
+                const response = await fetch(`api/settings/rules/${encodeURIComponent(rule.id)}`, {
+                    method: 'DELETE'
+                });
+                if (!response.ok && response.status !== 404) {
+                    allRemoved = false;
+                }
+            } catch {
+                allRemoved = false;
+            }
+        }
+
+        await loadRules();
+        showToast(allRemoved ? '已取消隱藏' : '部分規則移除失敗，請稍後再試', !allRemoved);
+        if (state.groupId) {
+            selectGroup(state.groupId);
+        }
+        pollGroups();
+    }
+
+    async function addHighlightUser(userId, groupId) {
+        const storeLocally = rulesApi.loadDefaultStore(localStorage) === 'local';
+        const scopeLabel = groupId === null ? '全部群組' : '目前群組';
+        const storeLabel = storeLocally ? '本機' : '全站';
+
+        if (storeLocally) {
+            const created = rulesApi.addLocalRule(localStorage, {
+                kind: 'HighlightUser',
+                userId,
+                applyToAllGroups: groupId === null,
+                groupIds: groupId === null ? [] : [groupId]
+            }, (msg) => showToast(msg, true));
+            if (!created) {
+                return;
+            }
+            state.rules.push(created);
+            refreshHighlightClasses();
+            showToast(`已將此人加入高亮（${scopeLabel}，${storeLabel}）`);
+            return;
+        }
+
+        try {
+            const response = await fetch('api/settings/rules', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    kind: 'HighlightUser',
+                    userId,
+                    applyToAllGroups: groupId === null,
+                    groupIds: groupId === null ? [] : [groupId]
+                })
             });
             if (!response.ok) {
                 showToast('操作失敗，請稍後再試', true);
                 return;
             }
             const created = await response.json();
-            if (!state.highlightRules) {
-                state.highlightRules = { keywords: [], users: [] };
-            }
-            if (!Array.isArray(state.highlightRules.users)) {
-                state.highlightRules.users = [];
-            }
-            const existsIndex = state.highlightRules.users.findIndex(u => u.id === created.id);
+            // API 對同一組合是冪等的，回來的可能是既有那一列——用 id 去重避免重複塞進快取
+            const existsIndex = state.rules.findIndex(r => r.source === 'global' && r.id === created.id);
+            const normalized = rulesApi.mergeRules([created], [])[0];
             if (existsIndex >= 0) {
-                state.highlightRules.users[existsIndex] = created;
+                state.rules[existsIndex] = normalized;
             } else {
-                state.highlightRules.users.push(created);
+                state.rules.push(normalized);
             }
 
             refreshHighlightClasses();
-            showToast(groupId === null ? '已將此人加入高亮（全部群組）' : '已將此人加入高亮（目前群組）');
+            showToast(`已將此人加入高亮（${scopeLabel}，${storeLabel}）`);
         } catch {
             showToast('操作失敗，請稍後再試', true);
         }
     }
 
-    async function removeHighlightUser(id, scope) {
-        try {
-            const response = await fetch(`api/settings/highlight-users/${encodeURIComponent(id)}`, {
-                method: 'DELETE'
-            });
-            if (!response.ok && response.status !== 404) {
-                showToast('操作失敗，請稍後再試', true);
-                return;
+    // 同一個人在同一個範圍下可能同時有全站與本機規則（例如先前在兩邊各加過一次）。
+    // 使用者按「取消高亮」的預期是「不要再高亮」，所以兩邊都要移除，不是只挑一條
+    async function removeHighlightUserRules(rules, scope) {
+        let allRemoved = true;
+        for (const rule of rules) {
+            if (rule.source === 'local') {
+                if (!rulesApi.removeLocalRule(localStorage, rule.localId, (msg) => showToast(msg, true))) {
+                    allRemoved = false;
+                }
+                continue;
             }
-            if (state.highlightRules?.users) {
-                state.highlightRules.users = state.highlightRules.users.filter(u => u.id !== id);
+            try {
+                const response = await fetch(`api/settings/rules/${encodeURIComponent(rule.id)}`, {
+                    method: 'DELETE'
+                });
+                // 404 當成已經不在了，一樣算移除成功
+                if (!response.ok && response.status !== 404) {
+                    allRemoved = false;
+                }
+            } catch {
+                allRemoved = false;
             }
+        }
 
-            refreshHighlightClasses();
+        const removedIds = new Set(rules.map(r => r.source === 'local' ? r.localId : r.id));
+        state.rules = state.rules.filter(r => !removedIds.has(r.source === 'local' ? r.localId : r.id));
+        refreshHighlightClasses();
+
+        if (allRemoved) {
             showToast(scope === 'all' ? '已取消此人的高亮（全部群組）' : '已取消此人的高亮（目前群組）');
-        } catch {
-            showToast('操作失敗，請稍後再試', true);
+        } else {
+            showToast('部分規則移除失敗，請稍後再試', true);
         }
     }
 
@@ -1366,6 +1500,100 @@
         return row;
     }
 
+    /// 合併列：不掛 .message-row。高亮重算、搜尋上色、Pending 內容更新、進場動畫都以
+    /// .message-row 逐列處理且只認單一 data-message-id，掛上去會被那些迴圈誤處理
+    function createMergedRow(op) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'merged-row';
+        row.dataset.mergeKeyword = op.keyword;
+        row.dataset.dateKey = op.dateKey;
+        row.dataset.messageIds = op.messages.map(m => m.id).join(',');
+
+        // 任一成員命中高亮，整列就發光——不然被合併起來的重要訊息會失去提示
+        if (op.messages.some(m => isHighlighted(m))) {
+            row.classList.add('highlighted');
+        }
+
+        const keywordEl = document.createElement('span');
+        keywordEl.className = 'merged-keyword';
+        keywordEl.textContent = op.keyword;
+        row.appendChild(keywordEl);
+
+        const countEl = document.createElement('span');
+        countEl.className = 'merged-count';
+        countEl.textContent = `${op.messages.length} 則`;
+        row.appendChild(countEl);
+
+        const names = [];
+        for (const m of op.messages) {
+            if (m.displayName && !names.includes(m.displayName)) {
+                names.push(m.displayName);
+            }
+        }
+        const namesEl = document.createElement('span');
+        namesEl.className = 'merged-names';
+        namesEl.textContent = names.length > 3
+            ? `${names.slice(0, 3).join('、')} 等 ${names.length} 人`
+            : names.join('、');
+        row.appendChild(namesEl);
+
+        const timeEl = document.createElement('span');
+        timeEl.className = 'msg-time';
+        timeEl.textContent = formatTime(op.messages[op.messages.length - 1].eventTimestamp);
+        row.appendChild(timeEl);
+
+        row.title = '點擊展開';
+        row.addEventListener('click', () => openMergedModal(op));
+        return row;
+    }
+
+    /// 展開合併列：並排顯示，一次盡量多則，方便逐則確認
+    function openMergedModal(op) {
+        els.mergedModalTitle.textContent = `${op.keyword}（${op.messages.length} 則）`;
+        els.mergedModalBody.innerHTML = '';
+
+        for (const message of op.messages) {
+            const card = document.createElement('div');
+            card.className = 'merged-card';
+            if (isHighlighted(message)) {
+                card.classList.add('highlighted');
+            }
+            // 搜尋跳轉的目標若落在合併列裡，開啟時標出來是哪一則
+            if (state.mergedModalFocusId != null && message.id === state.mergedModalFocusId) {
+                card.classList.add('focused');
+            }
+
+            const head = document.createElement('div');
+            head.className = 'merged-card-head';
+            head.appendChild(buildAvatarElement('merged-card-avatar', {
+                pictureUrl: message.pictureUrl,
+                iconKey: message.avatarIcon,
+                colorSeed: message.userId || message.displayName || '?'
+            }));
+            const name = document.createElement('span');
+            name.className = 'merged-card-name';
+            name.textContent = message.displayName;
+            head.appendChild(name);
+            const time = document.createElement('span');
+            time.className = 'merged-card-time';
+            time.textContent = formatTime(message.eventTimestamp);
+            head.appendChild(time);
+            card.appendChild(head);
+
+            // 內文沿用一般訊息的組裝：連結、關鍵字上色、XSS 防護全部繼承
+            const body = document.createElement('div');
+            body.className = 'merged-card-body';
+            body.appendChild(buildContentNode(message));
+            card.appendChild(body);
+
+            els.mergedModalBody.appendChild(card);
+        }
+
+        state.mergedModalFocusId = null;
+        bootstrap.Modal.getOrCreateInstance(els.mergedModal).show();
+    }
+
     // 只觀察往下接進來的列。prepend 進來的是「載入更早」的舊訊息，使用者正停在上面讀，
     // 那些列的圖片載入撐高時把畫面拉到底會直接毀掉閱讀位置（訊息少到撐不滿視窗時
     // isNearBottom 恆為真、following 也恆為真，一按載入更早就會被拉走）
@@ -1375,30 +1603,75 @@
         }
     }
 
-    function appendMessages(messages, animate) {
-        const list = els.messageList;
-        for (const message of messages) {
-            state.messagesCache.set(message.id, { text: message.text, userId: message.userId });
-            if (message.userId && message.profileResolved === false) {
-                state.pendingMemberIds.add(message.userId);
-            }
-            const key = dateKey(message.eventTimestamp);
-            if (key !== state.lastAppendedDateKey) {
-                list.appendChild(createDateSeparator(message.eventTimestamp));
-                state.lastAppendedDateKey = key;
-                state.lastAppendedSenderId = null;
-            }
+    function cacheMessage(message) {
+        state.messagesCache.set(message.id, {
+            text: message.text,
+            userId: message.userId,
+            messageType: message.messageType,
+            eventTimestamp: message.eventTimestamp,
+            displayName: message.displayName,
+            pictureUrl: message.pictureUrl,
+            avatarIcon: message.avatarIcon,
+            stickerId: message.stickerId,
+            content: message.content
+        });
+        if (message.userId && message.profileResolved === false) {
+            state.pendingMemberIds.add(message.userId);
+        }
+    }
 
-            const showAvatarAndName = message.userId !== state.lastAppendedSenderId;
-            state.lastAppendedSenderId = message.userId;
-
-            const row = createMessageRow(message, showAvatarAndName);
-            observeRowForRepin(row);
+    /// 把 rules.js 算出來的操作序列變成 DOM。append 與 prepend 共用，
+    /// 差別只在把節點放進 list 還是 fragment
+    function renderOperations(operations, container, animate) {
+        for (const op of operations) {
+            if (op.type === 'separator') {
+                container.appendChild(createDateSeparator(op.message.eventTimestamp));
+                continue;
+            }
+            const row = op.type === 'group'
+                ? createMergedRow(op)
+                : createMessageRow(op.message, op.showAvatarAndName);
             if (animate) {
                 row.classList.add('message-enter');
             }
-            list.appendChild(row);
+            container.appendChild(row);
         }
+    }
+
+    function appendMessages(messages, animate) {
+        const list = els.messageList;
+        for (const message of messages) {
+            cacheMessage(message);
+        }
+
+        // 尾端那一組合併列可能還會被下一批接上去，所以它先留在 tail 裡不渲染；
+        // 這裡把上一次留下的那一組先從畫面上撤掉，等這一批算完再重新畫（見 state.appendTail）
+        removeTrailingPendingGroup();
+
+        const planned = rulesApi.planMessageRows(state.rules, messages, state.groupId, state.appendTail);
+        renderOperations(planned.operations, list, animate);
+
+        // 尾端那一組（可能只有一則、也可能是還在累積的合併列）先畫出來，
+        // 下一批進來時會先撤掉再重畫，使用者看到的是計數持續累加
+        const flushed = rulesApi.flushTail(planned.tail);
+        state.appendTail = planned.tail;
+        state.trailingPendingCount = flushed.operations.length;
+        renderOperations(flushed.operations, list, animate);
+
+        // 只觀察往下接進來的列（見 observeRowForRepin 的說明）
+        for (const row of list.querySelectorAll('.message-row:not([data-repin-observed]), .merged-row:not([data-repin-observed])')) {
+            row.dataset.repinObserved = '1';
+            observeRowForRepin(row);
+        }
+    }
+
+    /// 撤掉「尾端還在累積」的那幾列，讓下一批能重畫成更新後的樣子
+    function removeTrailingPendingGroup() {
+        const count = state.trailingPendingCount ?? 0;
+        for (let i = 0; i < count; i++) {
+            els.messageList.lastElementChild?.remove();
+        }
+        state.trailingPendingCount = 0;
     }
 
     function prependMessages(messages) {
@@ -1419,23 +1692,16 @@
             : null;
 
         const fragment = document.createDocumentFragment();
-        let lastDateKey = null;
-        let lastSenderId = null;
         for (const message of messages) {
-            state.messagesCache.set(message.id, { text: message.text, userId: message.userId });
-            if (message.userId && message.profileResolved === false) {
-                state.pendingMemberIds.add(message.userId);
-            }
-            const key = dateKey(message.eventTimestamp);
-            if (key !== lastDateKey) {
-                fragment.appendChild(createDateSeparator(message.eventTimestamp));
-                lastDateKey = key;
-                lastSenderId = null;
-            }
-            const showAvatarAndName = message.userId !== lastSenderId;
-            lastSenderId = message.userId;
-            fragment.appendChild(createMessageRow(message, showAvatarAndName));
+            cacheMessage(message);
         }
+
+        const planned = rulesApi.planMessageRows(state.rules, messages, state.groupId, null);
+        renderOperations(planned.operations, fragment, false);
+        // prepend 的尾端要立刻結算：它接的是「既有清單的頂端」，不是還會再進來的新訊息
+        const flushed = rulesApi.flushTail(planned.tail);
+        renderOperations(flushed.operations, fragment, false);
+        const lastDateKey = planned.tail.dateKey;
 
         list.insertBefore(fragment, list.firstChild);
 
@@ -1755,7 +2021,9 @@
         state.chatHeaderData = group ? {
             displayName: group.displayName,
             pictureUrl: group.pictureUrl,
-            memberCount: group.memberCount
+            memberCount: group.memberCount,
+            // 後端說名稱與頭貼都還沒定案時，pollPendingProfiles 會用比側欄快的節奏追查這一個群組
+            profileResolved: group.profileResolved
         } : null;
 
         els.chatHeaderAvatar.replaceWith(buildAvatarElement('chat-header-avatar', {
@@ -1775,7 +2043,10 @@
         }
         return state.chatHeaderData.displayName !== group.displayName ||
                state.chatHeaderData.pictureUrl !== group.pictureUrl ||
-               state.chatHeaderData.memberCount !== group.memberCount;
+               state.chatHeaderData.memberCount !== group.memberCount ||
+               // 也要看解析旗標：頭貼從「還沒抓到」變成「試過但拿不到」時前三個欄位都不會動，
+               // 漏掉這條的話 pollPendingProfiles 會一直以為還沒解析完而白查到次數用盡
+               state.chatHeaderData.profileResolved !== group.profileResolved;
     }
 
     // === 訊息搜尋 ===
@@ -1924,8 +2195,10 @@
             if (page.truncated) {
                 els.messageList.insertBefore(createTruncatedNotice(), els.messageList.firstChild);
             }
+            // oldestId 同樣取回應的游標（未過濾集合的最小 Id），與其他路徑一致；
+            // windowNewestId 只能取畫面上最後一則——aroundId 屬歷史檢視，回應刻意不帶 latestId
+            state.oldestId = page.oldestId ?? state.oldestId;
             if (page.messages.length > 0) {
-                state.oldestId = page.messages[0].id;
                 state.windowNewestId = page.messages[page.messages.length - 1].id;
             }
             state.hasMoreOlder = page.hasMore;
@@ -1933,7 +2206,17 @@
             updateLoadNewerButton();
             highlightQueryInMessageList(query);
 
-            const targetRow = els.messageList.querySelector(`[data-message-id="${result.messageId}"]`);
+            // 目標可能被收進合併列裡（那一列沒有 data-message-id，只有一串 data-message-ids）。
+            // 這種情況閃爍整個合併列並記下焦點，使用者點開時那張卡片會標出來——
+            // 不自動開視窗，跳轉的預期是「看到它在哪」，不是「彈一個對話框」
+            let targetRow = els.messageList.querySelector(`[data-message-id="${result.messageId}"]`);
+            if (!targetRow) {
+                targetRow = [...els.messageList.querySelectorAll('.merged-row')].find(row =>
+                    (row.dataset.messageIds || '').split(',').includes(String(result.messageId)));
+                if (targetRow) {
+                    state.mergedModalFocusId = result.messageId;
+                }
+            }
             if (targetRow) {
                 targetRow.scrollIntoView({ block: 'center' });
                 targetRow.classList.add('message-highlight-flash');
@@ -2103,6 +2386,13 @@
         state.pendingContentIds.clear();
         state.pendingMemberIds.clear();
         state.memberResolveAttempts.clear();
+        // 合併的接續狀態也要歸零，否則換群組後第一批會接到上一個群組的尾巴
+        state.appendTail = null;
+        state.trailingPendingCount = 0;
+        // 換群組就把解析節奏歸零，新群組的名稱／頭貼要從最密的節奏重新追
+        state.profilePollTick = 0;
+        state.profilePollRound = 0;
+        state.groupResolveAttempts = 0;
         state.lastAppendedDateKey = null;
         state.lastAppendedSenderId = null;
     }
@@ -2114,9 +2404,10 @@
         if (page.truncated) {
             els.messageList.insertBefore(createTruncatedNotice(), els.messageList.firstChild);
         }
-        if (page.messages.length > 0) {
-            state.oldestId = page.messages[0].id;
-        }
+        // 游標一律取回應的 oldestId／latestId，不要用「畫面上第一則／最後一則」的 id：
+        // 隱藏規則把整批濾光時畫面上一則都沒有，拿不到 id 就推不動游標，
+        // 「載入更早」會永遠沒反應、輪詢會每三秒重撈同一批（見後端的游標契約）
+        state.oldestId = page.oldestId ?? state.oldestId;
         state.newestId = page.latestId ?? state.newestId;
         // 開著的群組視為已讀（LINE 慣例），把已讀基準推進到目前視窗最後一則
         markGroupRead(state.groupId, state.newestId);
@@ -2173,8 +2464,10 @@
                     // 丟掉的是更久遠的那批訊息，hasMore 仍為 true，下一次按「載入更早」就會接回來，
                     // 中間並無缺口，不需要（也不應該）在此處提示，避免誤導使用者以為對話有缺漏。
                     prependMessages(page.messages);
-                    state.oldestId = page.messages[0].id;
                 }
+                // 游標推進與「畫面上有沒有接到訊息」分開：這一批可能整批被隱藏規則濾光，
+                // 但資料庫確實往前走了，游標要跟著走，否則按鈕按下去永遠停在原地
+                state.oldestId = page.oldestId ?? state.oldestId;
                 state.hasMoreOlder = page.hasMore;
             }
             setConnectionOk(true);
@@ -2199,10 +2492,17 @@
             if (token !== state.requestToken) {
                 return;
             }
+            // 游標推進與「畫面上有沒有接到訊息」分開：這一批可能整批被隱藏規則濾光，
+            // 但資料庫確實往前走了，游標要跟著走（見後端的游標契約）
+            const advancedTo = page.latestId ?? null;
             if (page.messages.length > 0) {
                 appendMessages(page.messages, false);
-                state.windowNewestId = page.messages[page.messages.length - 1].id;
-            } else {
+            }
+            if (advancedTo != null) {
+                state.windowNewestId = advancedTo;
+            }
+            if (page.messages.length === 0 && advancedTo == null) {
+                // 真的沒有更新的訊息了（不是被隱藏濾光——那種情況 latestId 會有值）。
                 // lastMessageId 漂移（指向已被保留期清除的訊息）時 afterId 會永遠回 0 筆、
                 // maybeExitHistoricalView 的條件永遠不成立，沒有這個 latch 的話使用者停在底部時
                 // 每個捲動 tick 都會打一次空請求。
@@ -2221,7 +2521,8 @@
         }
     }
 
-    // afterId 的回應不帶 latestId，判斷「是否追上最新」只能靠側欄資料（每 10 秒更新一次）。
+    // 判斷「是否追上最新」靠側欄資料（每 10 秒更新一次）——afterId 的回應雖然帶 latestId，
+    // 但那是「這次撈到哪」，不是「全群組的最後一則是哪」，兩者在被隱藏濾光時會不同。
     // 追上之後要把即時輪詢的基準交棒給 windowNewestId，否則 pollNewer 會從舊的 newestId
     // 重新抓一次，畫面會出現重複訊息
     function maybeExitHistoricalView() {
@@ -2255,10 +2556,11 @@
                 if (token !== state.requestToken) {
                     return;
                 }
+                // 這一輪可能撈到訊息但全被隱藏濾掉，游標仍要前進（理由同上）
+                state.newestId = page.latestId ?? state.newestId;
                 if (page.messages.length > 0) {
                     const wasFollowing = state.following;
                     appendMessages(page.messages, true);
-                    state.newestId = page.messages[page.messages.length - 1].id;
                     // 新訊息接進目前開著的群組，同步推進已讀基準（側欄不會對正在看的群組跳未讀）
                     markGroupRead(state.groupId, state.newestId);
                     if (wasFollowing) {
@@ -2270,6 +2572,7 @@
                 }
             }
             await pollPendingStatuses(token);
+            await pollPendingProfiles(token);
             setConnectionOk(true);
         } catch {
             setConnectionOk(false);
@@ -2302,11 +2605,70 @@
         }
     }
 
-    async function pollPendingMembers() {
+    // 名稱／頭貼的解析輪詢總入口，掛在 3 秒的訊息輪詢尾巴上（比照 pollPendingStatuses 的做法），
+    // 不另開計時器。節奏：前 PROFILE_FAST_POLL_ROUNDS 輪每次都查，之後每
+    // PROFILE_SLOW_POLL_EVERY 輪查一次。沒有待解析對象時把節奏歸零，下次進新群組重新開始
+    async function pollPendingProfiles(token) {
+        const needsMembers = state.pendingMemberIds.size > 0;
+        const needsGroup = state.chatHeaderData?.profileResolved === false
+            && state.groupResolveAttempts < GROUP_RESOLVE_MAX_ATTEMPTS;
+
+        if (!needsMembers && !needsGroup) {
+            state.profilePollTick = 0;
+            state.profilePollRound = 0;
+            return;
+        }
+
+        state.profilePollTick++;
+        if (state.profilePollRound >= PROFILE_FAST_POLL_ROUNDS
+            && state.profilePollTick % PROFILE_SLOW_POLL_EVERY !== 0) {
+            return;
+        }
+        state.profilePollRound++;
+
+        if (needsMembers) {
+            await pollPendingMembers(token);
+        }
+        if (needsGroup) {
+            await pollGroupProfile(token);
+        }
+    }
+
+    // 目前開著的群組本身的名稱／頭貼還沒定案時，查這一個群組就好，不必整份側欄重取。
+    // 解析完成的那一刻順手刷新一次側欄，讓側欄那一列的名稱與頭貼同步跟上——側欄列的組裝
+    // 只在 renderGroupList 一個地方，這裡不自己動 DOM，避免同一份渲染邏輯出現第二份
+    async function pollGroupProfile(token) {
+        if (state.groupProfilePolling) {
+            return;
+        }
+        state.groupProfilePolling = true;
+        try {
+            const groupId = state.groupId;
+            state.groupResolveAttempts++;
+            const group = await fetchJson(`api/groups/${encodeURIComponent(groupId)}`);
+            if (token !== state.requestToken || groupId !== state.groupId) {
+                return;
+            }
+            if (hasHeaderChanged(group)) {
+                updateChatHeader(group);
+            } else {
+                state.chatHeaderData.profileResolved = group.profileResolved;
+            }
+            if (group.profileResolved) {
+                state.groupResolveAttempts = GROUP_RESOLVE_MAX_ATTEMPTS;
+                await refreshGroupList();
+            }
+        } catch {
+            // 靜默略過，下一輪再試；次數已經加過，不會無限重試
+        } finally {
+            state.groupProfilePolling = false;
+        }
+    }
+
+    async function pollPendingMembers(token) {
         if (!state.groupId || document.hidden || state.memberPolling || state.pendingMemberIds.size === 0) {
             return;
         }
-        const token = state.requestToken;
         state.memberPolling = true;
         try {
             const pendingArray = Array.from(state.pendingMemberIds);
@@ -2765,6 +3127,25 @@
             state.pendingDeleteModalHide = false;
         });
 
+        els.mergedModal = $('merged-modal');
+        els.mergedModalTitle = $('merged-modal-title');
+        els.mergedModalBody = $('merged-modal-body');
+        els.hideUserModal = $('hide-user-confirm-modal');
+        els.hideUserModalP1 = $('hide-user-confirm-p1');
+        els.hideUserCancelBtn = $('hide-user-cancel-btn');
+        els.hideUserConfirmBtn = $('hide-user-confirm-btn');
+        els.hideUserCloseBtn = $('hide-user-confirm-close-btn');
+        // 同一個「待補關」樣板：淡入中被忽略的 hide() 在轉場結束後補做
+        els.hideUserModal.addEventListener('shown.bs.modal', () => {
+            if (state.pendingHideUserModalHide) {
+                state.pendingHideUserModalHide = false;
+                bootstrap.Modal.getInstance(els.hideUserModal)?.hide();
+            }
+        });
+        els.hideUserModal.addEventListener('hidden.bs.modal', () => {
+            state.pendingHideUserModalHide = false;
+        });
+
         initFontSizeToggle();
         applyChatWidth();
         loadReadState();
@@ -2866,7 +3247,7 @@
         // 設定 modal 關掉時，如果這次開啟期間真的改了東西（名稱顯示模式、關鍵字規則等），
         // settings.js 會發這個事件——重新載入目前群組的訊息視窗＋側欄，不用使用者自己重新整理
         document.addEventListener('messageservice:settings-changed', async () => {
-            await loadHighlightRules();
+            await loadRules();
             applyHighlightVisualSettings();
             if (state.groupId) {
                 selectGroup(state.groupId);
@@ -2875,11 +3256,10 @@
         });
 
         applyHighlightVisualSettings();
-        await loadHighlightRules();
+        await loadRules();
         loadGroups().catch(() => setConnectionOk(false));
         setInterval(pollNewer, POLL_INTERVAL_MS);
         setInterval(pollGroups, GROUP_POLL_INTERVAL_MS);
-        setInterval(pollPendingMembers, MEMBER_POLL_INTERVAL_MS);
         checkDatabaseFallback();
     }
 

@@ -21,4 +21,7 @@ public class ProfileCacheOptions
     /// <summary>每次背景補刷掃描最多挑選的候選筆數（群組與成員合計）。
     /// 避免在資料庫過期資料量大時一次將過多任務塞入佇列造成流量突波。</summary>
     public int BackfillMaxPerScan { get; set; } = 50;
+
+    /// <summary>同時處理幾筆刷新工作；LINE API 有限流，不宜調太高。</summary>
+    public int MaxConcurrency { get; set; } = 3;
 }

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using MessageService.Data;
@@ -9,6 +10,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace MessageService.Web.Tests.Api;
 
@@ -449,6 +451,76 @@ public class SettingsControllerTests : IDisposable
     }
 
     [Fact]
+    public async Task GetHostHeartbeats_WithProxyInfo_ReturnsProxyReachableAndStartedAt()
+    {
+        var startedAt = new DateTimeOffset(2026, 9, 4, 8, 0, 0, TimeSpan.Zero);
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.HostHeartbeats.Add(new HostHeartbeat
+            {
+                Role = "Edge",
+                MachineName = "edge-host",
+                LastSeenAt = DateTimeOffset.UtcNow,
+                ProxyReachable = true,
+                ProxyProcessStartedAt = startedAt
+            });
+            await Task.CompletedTask;
+        });
+
+        var rows = await _fixture.Client.GetFromJsonAsync<List<HostHeartbeatDto>>("/api/settings/host-heartbeats");
+
+        var row = Assert.Single(rows!);
+        Assert.True(row.ProxyReachable);
+        Assert.Equal(startedAt, row.ProxyProcessStartedAt);
+    }
+
+    [Fact]
+    public async Task GetHostHeartbeats_WithoutProxyInfo_ReturnsNullProxyFields()
+    {
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.HostHeartbeats.Add(new HostHeartbeat
+            {
+                Role = "Core",
+                MachineName = "core-host",
+                LastSeenAt = DateTimeOffset.UtcNow,
+                ProxyReachable = null,
+                ProxyProcessStartedAt = null
+            });
+            await Task.CompletedTask;
+        });
+
+        var rows = await _fixture.Client.GetFromJsonAsync<List<HostHeartbeatDto>>("/api/settings/host-heartbeats");
+
+        var row = Assert.Single(rows!);
+        Assert.Null(row.ProxyReachable);
+        Assert.Null(row.ProxyProcessStartedAt);
+    }
+
+    [Fact]
+    public async Task GetHostHeartbeats_WhenProxyUnreachable_ReturnsFalseAndNullStartedAt()
+    {
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.HostHeartbeats.Add(new HostHeartbeat
+            {
+                Role = "Edge",
+                MachineName = "edge-host",
+                LastSeenAt = DateTimeOffset.UtcNow,
+                ProxyReachable = false,
+                ProxyProcessStartedAt = null
+            });
+            await Task.CompletedTask;
+        });
+
+        var rows = await _fixture.Client.GetFromJsonAsync<List<HostHeartbeatDto>>("/api/settings/host-heartbeats");
+
+        var row = Assert.Single(rows!);
+        Assert.False(row.ProxyReachable);
+        Assert.Null(row.ProxyProcessStartedAt);
+    }
+
+    [Fact]
     public async Task GetHostHeartbeats_MultipleHosts_OrderedByRoleThenMachineName()
     {
         await _fixture.SeedAsync(async dbContext =>
@@ -747,5 +819,58 @@ public class SettingsControllerTests : IDisposable
             builder.ConfigureServices(services =>
                 services.AddSingleton<IStartupFilter>(new FakeRemoteIpStartupFilter(IPAddress.Parse("127.0.0.1"))));
         });
+    }
+
+    [Fact]
+    public async Task CreateKeyword_WritesAuditLogInformation_WithKindAndValue()
+    {
+        var logProvider = new CapturingLoggerProvider();
+        using var customFactory = _fixture.Factory.WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureServices(services =>
+                services.AddLogging(logging => logging.AddProvider(logProvider)));
+        });
+        using var client = customFactory.CreateClient();
+
+        var response = await client.PostAsJsonAsync(
+            "/api/settings/keywords",
+            new UpsertMaskKeywordDto("AUDIT_MASK", null, true, null));
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        var auditLog = Assert.Single(logProvider.Logs, l =>
+            l.Level == LogLevel.Information &&
+            l.Message.Contains(nameof(MaskKeyword)) &&
+            l.Message.Contains("AUDIT_MASK"));
+
+        Assert.Contains("127.0.0.1", auditLog.Message);
+        Assert.Contains("全部群組", auditLog.Message);
+    }
+
+    private sealed class TestLogEntry
+    {
+        public LogLevel Level { get; init; }
+        public string Message { get; init; } = string.Empty;
+    }
+
+    private sealed class CapturingLoggerProvider : ILoggerProvider
+    {
+        public ConcurrentBag<TestLogEntry> Logs { get; } = [];
+
+        public ILogger CreateLogger(string categoryName) => new CapturingLogger(this);
+        public void Dispose() { }
+
+        private sealed class CapturingLogger(CapturingLoggerProvider provider) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => true;
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                provider.Logs.Add(new TestLogEntry
+                {
+                    Level = logLevel,
+                    Message = formatter(state, exception)
+                });
+            }
+        }
     }
 }

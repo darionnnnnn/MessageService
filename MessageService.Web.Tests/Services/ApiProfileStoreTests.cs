@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using MessageService.Services;
 using MessageService.Tests.TestSupport;
 
@@ -145,5 +146,100 @@ public class ApiProfileStoreTests
         Assert.Equal("/api/ingest/profiles/stale", uri.AbsolutePath);
         Assert.Contains("max=50", uri.Query);
         Assert.Contains("cutoff=2026-08-12T10%3A00%3A00.0000000%2B00%3A00", uri.Query);
+    }
+
+    [Fact]
+    public void ProfileStaleness_DeserializeOldJsonWithoutGranularFlags_EffectiveFlagsFallbackToGroupStale()
+    {
+        // 舊版 Core 回傳的 JSON 沒有新欄位
+        var json = """
+            {
+                "groupStale": true,
+                "memberStale": false,
+                "groupPictureFetchedUrl": "https://example.com/g.png",
+                "memberPictureFetchedUrl": null,
+                "hasGroupPicture": true,
+                "hasMemberPicture": false
+            }
+            """;
+        var staleness = JsonSerializer.Deserialize<ProfileStaleness>(
+            json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+
+        Assert.NotNull(staleness);
+        Assert.True(staleness.GroupStale);
+        Assert.False(staleness.MemberStale);
+        Assert.Null(staleness.GroupNameStale);
+        Assert.Null(staleness.MemberNameStale);
+        Assert.Null(staleness.GroupPictureStale);
+        Assert.Null(staleness.MemberPictureStale);
+        Assert.Null(staleness.GroupPictureUrl);
+        Assert.Null(staleness.MemberPictureUrl);
+
+        // Effective 計算屬性應退回 GroupStale / MemberStale
+        Assert.Equal(staleness.GroupStale, staleness.EffectiveGroupNameStale);
+        Assert.Equal(staleness.GroupStale, staleness.EffectiveGroupPictureStale);
+        Assert.True(staleness.EffectiveGroupNameStale);
+        Assert.True(staleness.EffectiveGroupPictureStale);
+        Assert.False(staleness.EffectiveMemberNameStale);
+        Assert.False(staleness.EffectiveMemberPictureStale);
+    }
+
+    [Fact]
+    public void ProfileRefreshTask_DeserializeOldJsonWithoutPhaseAndPictureUrlHint_PhaseDefaultsToNameAndPictureUrlHintIsNull()
+    {
+        // 舊版 Core 回傳的 JSON 沒有 Phase 與 PictureUrlHint
+        var json = """
+            {
+                "groupId": "G1",
+                "userId": "U1"
+            }
+            """;
+        var task = JsonSerializer.Deserialize<ProfileRefreshTask>(
+            json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+
+        Assert.NotNull(task);
+        Assert.Equal("G1", task.GroupId);
+        Assert.Equal("U1", task.UserId);
+        Assert.Equal(ProfileRefreshPhase.Name, task.Phase);
+        Assert.Null(task.PictureUrlHint);
+    }
+
+    [Fact]
+    public async Task GetStalenessAsync_OldCoreResponseWithoutGranularFlags_EffectiveFlagsFallbackToGroupStale()
+    {
+        var (store, _) = Create(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                """{"groupStale":true,"memberStale":false}""",
+                System.Text.Encoding.UTF8,
+                "application/json")
+        });
+
+        var staleness = await store.GetStalenessAsync("G1", "U1", DateTimeOffset.UtcNow, CancellationToken.None);
+
+        Assert.True(staleness.GroupStale);
+        Assert.Null(staleness.GroupNameStale);
+        Assert.Null(staleness.GroupPictureStale);
+        Assert.True(staleness.EffectiveGroupNameStale);
+        Assert.True(staleness.EffectiveGroupPictureStale);
+    }
+
+    [Fact]
+    public async Task GetStaleProfilesAsync_OldCoreResponseWithoutPhaseAndHint_PhaseDefaultsToName()
+    {
+        var (store, _) = Create(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                """[{"groupId":"G1","userId":null}]""",
+                System.Text.Encoding.UTF8,
+                "application/json")
+        });
+
+        var tasks = await store.GetStaleProfilesAsync(10, DateTimeOffset.UtcNow, CancellationToken.None);
+
+        var task = Assert.Single(tasks);
+        Assert.Equal("G1", task.GroupId);
+        Assert.Equal(ProfileRefreshPhase.Name, task.Phase);
+        Assert.Null(task.PictureUrlHint);
     }
 }

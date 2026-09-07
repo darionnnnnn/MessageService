@@ -7,6 +7,7 @@ public partial class MaskingRuleSet(
     NameDisplayMode mode,
     IReadOnlyList<MaskKeyword> keywords,
     IReadOnlyDictionary<string, string> aliases,
+    IReadOnlyList<ViewerRule> hideRules,
     PiiMaskingSettings? piiSettings = null) : IMaskingRuleSet
 {
     // 沒指定時退回 ViewerSettings 的類別預設（見 PiiMaskingSettings.Defaults 的單一定義點說明）
@@ -77,7 +78,88 @@ public partial class MaskingRuleSet(
 
     public bool RequiresAnonymousIdentity => mode == NameDisplayMode.Anonymous;
 
+    public bool ShouldHideText(string groupId, string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return false;
+        }
+
+        foreach (var rule in hideRules)
+        {
+            if (rule.Kind != ViewerRuleKind.HideKeyword ||
+                string.IsNullOrEmpty(rule.Keyword) ||
+                !AppliesToGroup(rule, groupId))
+            {
+                continue;
+            }
+
+            if (text.Contains(rule.Keyword, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public bool ShouldHideUser(string groupId, string? userId)
+    {
+        if (userId is null)
+        {
+            return false;
+        }
+
+        return GetHiddenUserIds(groupId).Contains(userId);
+    }
+
+    public IReadOnlySet<string> GetHiddenUserIds(string groupId)
+    {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var rule in hideRules)
+        {
+            if (rule.Kind == ViewerRuleKind.HideUser &&
+                !string.IsNullOrEmpty(rule.UserId) &&
+                AppliesToGroup(rule, groupId))
+            {
+                set.Add(rule.UserId);
+            }
+        }
+        return set;
+    }
+
+    public bool HasHideRules(string? groupId = null)
+    {
+        foreach (var rule in hideRules)
+        {
+            if (rule.Kind != ViewerRuleKind.HideKeyword && rule.Kind != ViewerRuleKind.HideUser)
+            {
+                continue;
+            }
+
+            if (rule.Kind == ViewerRuleKind.HideKeyword && string.IsNullOrEmpty(rule.Keyword))
+            {
+                continue;
+            }
+
+            if (rule.Kind == ViewerRuleKind.HideUser && string.IsNullOrEmpty(rule.UserId))
+            {
+                continue;
+            }
+
+            if (groupId is null || AppliesToGroup(rule, groupId))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool AppliesToGroup(MaskKeyword rule, string groupId) =>
+        rule.ApplyToAllGroups || rule.Groups.Any(g => g.GroupId == groupId);
+
+    private static bool AppliesToGroup(ViewerRule rule, string groupId) =>
         rule.ApplyToAllGroups || rule.Groups.Any(g => g.GroupId == groupId);
 
     /// <summary>首尾字保留、中間 * 遮蔽；2 字只留首字（如「小明」→「小*」）；1 字全遮。</summary>

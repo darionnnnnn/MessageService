@@ -1278,4 +1278,252 @@ public class DbProfileStoreTests : IDisposable
         Assert.Equal("Group 1 Renamed", group2.GroupName);
         Assert.Equal(42, group2.MemberCount);
     }
+
+    [Fact]
+    public async Task GetStalenessAsync_RowDoesNotExist_NameStaleIsTrue()
+    {
+        var store = new DbProfileStore(_dbContext, CreateCipher(false), NullLogger<DbProfileStore>.Instance);
+
+        var staleness = await store.GetStalenessAsync("g_nonexistent", "u_nonexistent", DateTimeOffset.UtcNow, CancellationToken.None);
+
+        Assert.True(staleness.GroupNameStale);
+        Assert.True(staleness.EffectiveGroupNameStale);
+        Assert.True(staleness.MemberNameStale);
+        Assert.True(staleness.EffectiveMemberNameStale);
+        Assert.True(staleness.GroupStale);
+        Assert.True(staleness.MemberStale);
+    }
+
+    [Fact]
+    public async Task GetStalenessAsync_RowDoesNotExist_PictureStaleIsFalse()
+    {
+        var store = new DbProfileStore(_dbContext, CreateCipher(false), NullLogger<DbProfileStore>.Instance);
+
+        var staleness = await store.GetStalenessAsync("g_nonexistent", "u_nonexistent", DateTimeOffset.UtcNow, CancellationToken.None);
+
+        Assert.False(staleness.GroupPictureStale);
+        Assert.False(staleness.EffectiveGroupPictureStale);
+        Assert.False(staleness.MemberPictureStale);
+        Assert.False(staleness.EffectiveMemberPictureStale);
+    }
+
+    [Fact]
+    public async Task GetStalenessAsync_FreshUpdatedAt_PictureUrlDifferentFromFetched_NameNotStale_PictureStale()
+    {
+        var store = new DbProfileStore(_dbContext, CreateCipher(false), NullLogger<DbProfileStore>.Instance);
+
+        _dbContext.Groups.Add(new Group
+        {
+            GroupId = "g_pic_diff",
+            GroupName = "Group Pic Diff",
+            PictureUrl = "https://example.com/new.png",
+            PictureFetchedUrl = "https://example.com/old.png",
+            UpdatedAt = DateTimeOffset.UtcNow
+        });
+        await _dbContext.SaveChangesAsync();
+        _dbContext.ChangeTracker.Clear();
+
+        var staleness = await store.GetStalenessAsync("g_pic_diff", null, DateTimeOffset.UtcNow.AddMinutes(-5), CancellationToken.None);
+
+        Assert.False(staleness.GroupNameStale);
+        Assert.False(staleness.EffectiveGroupNameStale);
+        Assert.True(staleness.GroupPictureStale);
+        Assert.True(staleness.EffectiveGroupPictureStale);
+        Assert.True(staleness.GroupStale);
+    }
+
+    [Fact]
+    public async Task GetStalenessAsync_ExpiredUpdatedAt_NullPictureUrl_NameStale_PictureNotStale()
+    {
+        var store = new DbProfileStore(_dbContext, CreateCipher(false), NullLogger<DbProfileStore>.Instance);
+
+        _dbContext.Groups.Add(new Group
+        {
+            GroupId = "g_expired_nopic",
+            GroupName = "Group Expired No Pic",
+            PictureUrl = null,
+            UpdatedAt = DateTimeOffset.UtcNow.AddDays(-10)
+        });
+        await _dbContext.SaveChangesAsync();
+        _dbContext.ChangeTracker.Clear();
+
+        var staleness = await store.GetStalenessAsync("g_expired_nopic", null, DateTimeOffset.UtcNow.AddDays(-7), CancellationToken.None);
+
+        Assert.True(staleness.GroupNameStale);
+        Assert.True(staleness.EffectiveGroupNameStale);
+        Assert.False(staleness.GroupPictureStale);
+        Assert.False(staleness.EffectiveGroupPictureStale);
+        Assert.True(staleness.GroupStale);
+    }
+
+    [Fact]
+    public async Task GetStalenessAsync_SamePictureUrl_FreshUpdatedAt_BothNotStale()
+    {
+        var store = new DbProfileStore(_dbContext, CreateCipher(false), NullLogger<DbProfileStore>.Instance);
+
+        _dbContext.Groups.Add(new Group
+        {
+            GroupId = "g_same_pic",
+            GroupName = "Group Same Pic",
+            PictureUrl = "https://example.com/same.png",
+            PictureFetchedUrl = "https://example.com/same.png",
+            UpdatedAt = DateTimeOffset.UtcNow
+        });
+        await _dbContext.SaveChangesAsync();
+        _dbContext.ChangeTracker.Clear();
+
+        var staleness = await store.GetStalenessAsync("g_same_pic", null, DateTimeOffset.UtcNow.AddMinutes(-5), CancellationToken.None);
+
+        Assert.False(staleness.GroupNameStale);
+        Assert.False(staleness.EffectiveGroupNameStale);
+        Assert.False(staleness.GroupPictureStale);
+        Assert.False(staleness.EffectiveGroupPictureStale);
+        Assert.False(staleness.GroupStale);
+    }
+
+    [Fact]
+    public async Task GetStalenessAsync_ReturnsCurrentPictureUrls()
+    {
+        var store = new DbProfileStore(_dbContext, CreateCipher(false), NullLogger<DbProfileStore>.Instance);
+
+        _dbContext.Groups.Add(new Group
+        {
+            GroupId = "g_urls",
+            GroupName = "Group Urls",
+            PictureUrl = "https://example.com/group_avatar.png",
+            UpdatedAt = DateTimeOffset.UtcNow
+        });
+        _dbContext.GroupMembers.Add(new GroupMember
+        {
+            GroupId = "g_urls",
+            UserId = "u_urls",
+            DisplayName = "User Urls",
+            PictureUrl = "https://example.com/member_avatar.png",
+            UpdatedAt = DateTimeOffset.UtcNow
+        });
+        await _dbContext.SaveChangesAsync();
+        _dbContext.ChangeTracker.Clear();
+
+        var staleness = await store.GetStalenessAsync("g_urls", "u_urls", DateTimeOffset.UtcNow.AddMinutes(-5), CancellationToken.None);
+
+        Assert.Equal("https://example.com/group_avatar.png", staleness.GroupPictureUrl);
+        Assert.Equal("https://example.com/member_avatar.png", staleness.MemberPictureUrl);
+    }
+
+    [Fact]
+    public async Task GetStaleProfilesAsync_PictureOnlyStale_ReturnsTaskWithPicturePhaseAndUrlHint()
+    {
+        var store = new DbProfileStore(_dbContext, CreateCipher(false), NullLogger<DbProfileStore>.Instance);
+        var now = DateTimeOffset.UtcNow;
+        var cutoff = now.AddDays(-7);
+
+        // UpdatedAt 未過期（名稱未過期），但 PictureUrl != PictureFetchedUrl（圖檔過期）
+        _dbContext.Groups.Add(new Group
+        {
+            GroupId = "g_pic_only_stale",
+            GroupName = "圖檔過期群組",
+            UpdatedAt = now,
+            LastMessageId = 1,
+            PictureUrl = "https://example.com/new_g_pic.png",
+            PictureFetchedUrl = "https://example.com/old_g_pic.png"
+        });
+        _dbContext.GroupMembers.Add(new GroupMember
+        {
+            GroupId = "g_pic_only_stale",
+            UserId = "u_pic_only_stale",
+            DisplayName = "圖檔過期成員",
+            UpdatedAt = now,
+            PictureUrl = "https://example.com/new_u_pic.png",
+            PictureFetchedUrl = null
+        });
+        await _dbContext.SaveChangesAsync();
+        _dbContext.ChangeTracker.Clear();
+
+        var results = await store.GetStaleProfilesAsync(10, cutoff, CancellationToken.None);
+
+        var groupTask = Assert.Single(results, t => t.GroupId == "g_pic_only_stale" && t.UserId == null);
+        Assert.Equal(ProfileRefreshPhase.Picture, groupTask.Phase);
+        Assert.Equal("https://example.com/new_g_pic.png", groupTask.PictureUrlHint);
+
+        var memberTask = Assert.Single(results, t => t.GroupId == "g_pic_only_stale" && t.UserId == "u_pic_only_stale");
+        Assert.Equal(ProfileRefreshPhase.Picture, memberTask.Phase);
+        Assert.Equal("https://example.com/new_u_pic.png", memberTask.PictureUrlHint);
+    }
+
+    [Fact]
+    public async Task GetStaleProfilesAsync_NameStale_ReturnsTaskWithNamePhaseAndNullUrlHint()
+    {
+        var store = new DbProfileStore(_dbContext, CreateCipher(false), NullLogger<DbProfileStore>.Instance);
+        var now = DateTimeOffset.UtcNow;
+        var cutoff = now.AddDays(-7);
+
+        // UpdatedAt < cutoff（名稱過期）
+        _dbContext.Groups.Add(new Group
+        {
+            GroupId = "g_name_stale",
+            GroupName = "名稱過期群組",
+            UpdatedAt = now.AddDays(-10),
+            LastMessageId = 1,
+            PictureUrl = "https://example.com/g_pic.png",
+            PictureFetchedUrl = "https://example.com/g_pic.png"
+        });
+        _dbContext.GroupMembers.Add(new GroupMember
+        {
+            GroupId = "g_name_stale",
+            UserId = "u_name_stale",
+            DisplayName = "名稱過期成員",
+            UpdatedAt = now.AddDays(-10),
+            PictureUrl = "https://example.com/u_pic.png",
+            PictureFetchedUrl = null
+        });
+        await _dbContext.SaveChangesAsync();
+        _dbContext.ChangeTracker.Clear();
+
+        var results = await store.GetStaleProfilesAsync(10, cutoff, CancellationToken.None);
+
+        var groupTask = Assert.Single(results, t => t.GroupId == "g_name_stale" && t.UserId == null);
+        Assert.Equal(ProfileRefreshPhase.Name, groupTask.Phase);
+        Assert.Null(groupTask.PictureUrlHint);
+
+        var memberTask = Assert.Single(results, t => t.GroupId == "g_name_stale" && t.UserId == "u_name_stale");
+        Assert.Equal(ProfileRefreshPhase.Name, memberTask.Phase);
+        Assert.Null(memberTask.PictureUrlHint);
+    }
+
+
+    /// <summary>體檢輪迴歸：圖檔階段的 upsert 只帶圖檔、不帶名稱。若這一列在名稱階段之後被刪掉
+    /// （使用者刪群組），不可以把它建回來變成一列沒有名字的殭屍群組。</summary>
+    [Fact]
+    public async Task UpsertGroupAsync_PictureOnlyForMissingGroup_DoesNotCreateRow()
+    {
+        var store = new DbProfileStore(_dbContext, CreateCipher(false), NullLogger<DbProfileStore>.Instance);
+        var pictureOnly = new GroupSummary("ghost", GroupName: null, "https://example.com/pic", [1, 2, 3], "image/jpeg");
+
+        await store.UpsertGroupAsync("ghost", pictureOnly, CancellationToken.None);
+
+        Assert.False(await _dbContext.Groups.AnyAsync(g => g.GroupId == "ghost"));
+        Assert.False(await _dbContext.GroupPictures.AnyAsync(p => p.GroupId == "ghost"));
+    }
+
+    [Fact]
+    public async Task UpsertMemberAsync_PictureOnlyForMissingMember_DoesNotCreateRow()
+    {
+        var store = new DbProfileStore(_dbContext, CreateCipher(false), NullLogger<DbProfileStore>.Instance);
+        var pictureOnly = new MemberProfile("u-ghost", DisplayName: null, "https://example.com/pic", [1, 2, 3], "image/jpeg");
+
+        await store.UpsertMemberAsync("g1", "u-ghost", pictureOnly, CancellationToken.None);
+
+        Assert.False(await _dbContext.GroupMembers.AnyAsync(m => m.GroupId == "g1" && m.UserId == "u-ghost"));
+    }
+
+    /// <summary>反例：名稱階段帶著名字來、列不存在，仍然要建列（那是正常的首次快取）。</summary>
+    [Fact]
+    public async Task UpsertGroupAsync_NameOnlyForMissingGroup_CreatesRow()
+    {
+        var store = new DbProfileStore(_dbContext, CreateCipher(false), NullLogger<DbProfileStore>.Instance);
+
+        await store.UpsertGroupAsync("fresh", new GroupSummary("fresh", "新群組", null), CancellationToken.None);
+
+        Assert.Equal("新群組", (await _dbContext.Groups.SingleAsync(g => g.GroupId == "fresh")).GroupName);
+    }
 }

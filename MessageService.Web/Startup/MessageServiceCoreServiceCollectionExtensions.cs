@@ -80,6 +80,11 @@ public static class MessageServiceCoreServiceCollectionExtensions
         builder.Services.AddSingleton(ProcessOwnerId.Instance);
         builder.Services.AddTransient<IngestApiKeyHandler>();
         builder.Services.AddTransient<LineAuthorizationHandler>();
+        builder.Services.AddHttpClient("edge-proxy-errors", client =>
+        {
+            client.Timeout = TimeSpan.FromSeconds(5);
+        });
+        builder.Services.AddSingleton<EdgeProxyStatusProbe>();
 
         // 需求2：Database:Provider 顯式設定永遠優先；未設定時依 ConnectionStrings:SqlServer 有沒有值
         // 推導（純推導邏輯見 DatabaseProviderResolver，可單元測試）
@@ -335,19 +340,27 @@ public static class MessageServiceCoreServiceCollectionExtensions
                 ConfigureLineClient(sp, client, "line/data/");
                 client.Timeout = TimeSpan.FromMinutes(10);
             }).AddHttpMessageHandler<LineAuthorizationHandler>();
+            // 貼圖 PNG 尺寸與頭貼同級；不設就是預設 100 秒，而名稱／頭貼的刷新是串行的，一筆卡住會拖住整條佇列
             builder.Services.AddHttpClient(LineContentClient.StickerHttpClientName, (sp, client) =>
             {
                 ConfigureLineClient(sp, client, "line/sticker/");
+                client.Timeout = TimeSpan.FromSeconds(15);
             });
+            // 只取一小段 JSON（群組摘要／成員 profile／成員數），正常是幾百毫秒；不設就是預設 100 秒，而名稱／頭貼的刷新是串行的，一筆卡住會拖住整條佇列
             builder.Services.AddHttpClient(LineProfileClient.HttpClientName, (sp, client) =>
             {
                 ConfigureLineClient(sp, client, "line/api/");
+                client.Timeout = TimeSpan.FromSeconds(10);
             }).AddHttpMessageHandler<LineAuthorizationHandler>();
             // 緩衝上限必須大於 MaxImageSize（預留 1024 位元組餘量），
             // 避免稍微超過 2MB 的圖片在 ReadAsByteArrayAsync 階段直接噴緩衝溢位例外被當成 Transient，
             // 讓 DownloadPictureAsync 能讀入並依實際長度正確判定為永久失敗（Permanent）。
-            builder.Services.AddHttpClient(LineProfileClient.ImageHttpClientName,
-                client => client.MaxResponseContentBufferSize = LineProfileClient.MaxImageSize + 1024);
+            // 頭貼圖檔上限 2MB；不設就是預設 100 秒，而名稱／頭貼的刷新是串行的，一筆卡住會拖住整條佇列
+            builder.Services.AddHttpClient(LineProfileClient.ImageHttpClientName, client =>
+            {
+                client.MaxResponseContentBufferSize = LineProfileClient.MaxImageSize + 1024;
+                client.Timeout = TimeSpan.FromSeconds(15);
+            });
 
             builder.Services.AddHostedService<ContentDownloadService>();
             builder.Services.AddHostedService<ProfileRefreshService>();
@@ -375,11 +388,6 @@ public static class MessageServiceCoreServiceCollectionExtensions
                 // payload 只有訊息中繼資料（無媒體 blob），不需要比照 LineContentClient 的長 timeout
                 client.Timeout = TimeSpan.FromSeconds(30);
             }).AddHttpMessageHandler<IngestApiKeyHandler>();
-
-            builder.Services.AddHttpClient("edge-proxy-errors", client =>
-            {
-                client.Timeout = TimeSpan.FromSeconds(5);
-            });
         }
 
         // outbox 一律是 SQLite（收錄端本機緩衝，跟主資料庫 provider 無關），Migrate() 那段（見

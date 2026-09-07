@@ -10,7 +10,7 @@ public sealed record GroupMessageDeletionResult(int MessageCount);
 
 public sealed record GroupDeletionResult(
     int MessageCount, int MemberCount, int AnonymousIdentityCount, int MaskKeywordScopeCount,
-    int HighlightScopeCount);
+    int RuleScopeCount);
 
 /// <summary>
 /// 提供群組歷史訊息刪除與群組本體刪除服務。
@@ -73,16 +73,30 @@ public class GroupDeletionService(
             .Where(g => g.GroupId == groupId)
             .ExecuteDeleteAsync(ct);
 
-        // 高亮規則的兩張表同樣只有裸 GroupId、沒有指向 Groups 的 FK，DB 不會級聯。
+        // 檢視規則的範圍表只有裸 GroupId、沒有指向 Groups 的 FK，DB 不會級聯。
         // 不刪的話會留下指向已不存在群組的殭屍規則：設定頁的「套用範圍」會退回顯示原始
-        // LINE groupId，而且 bot 重新加入同一個群組時舊規則會靜默復活
-        var highlightScopeCount = await dbContext.HighlightKeywordGroups
+        // LINE groupId，而且 bot 重新加入同一個群組時舊規則會靜默復活。
+        // 清掉該群組的範圍後，若規則為非全部群組且已無任何套用群組，整條規則一併刪除。
+        // 先記下哪些規則的範圍含這個群組，第二段刪除只限縮在這些規則裡——
+        // 否則「非全部群組且範圍為空」的條件會連跟這個群組無關、只是範圍留白的規則一起刪掉
+        var affectedRuleIds = await dbContext.ViewerRuleGroups
+            .Where(g => g.GroupId == groupId)
+            .Select(g => g.ViewerRuleId)
+            .Distinct()
+            .ToListAsync(ct);
+
+        var ruleScopeCount = await dbContext.ViewerRuleGroups
             .Where(g => g.GroupId == groupId)
             .ExecuteDeleteAsync(ct);
 
-        highlightScopeCount += await dbContext.HighlightUsers
-            .Where(u => u.GroupId == groupId)
-            .ExecuteDeleteAsync(ct);
+        if (affectedRuleIds.Count > 0)
+        {
+            await dbContext.ViewerRules
+                .Where(r => affectedRuleIds.Contains(r.Id)
+                    && !r.ApplyToAllGroups
+                    && !dbContext.ViewerRuleGroups.Any(g => g.ViewerRuleId == r.Id))
+                .ExecuteDeleteAsync(ct);
+        }
 
         await dbContext.Groups
             .Where(g => g.GroupId == groupId)
@@ -95,14 +109,14 @@ public class GroupDeletionService(
 
         logger.LogWarning(
             "Deleted group {GroupId} (requested by {ClientIp}): {MessageCount} message(s), {MemberCount} member(s), "
-            + "{AnonymousCount} anonymous identity/identities, {MaskCount} mask keyword scope(s), {HighlightCount} highlight rule(s)",
+            + "{AnonymousCount} anonymous identity/identities, {MaskCount} mask keyword scope(s), {RuleScopeCount} viewer rule scope(s)",
             groupId, DescribeClient(), messageCount, memberCount, anonymousIdentityCount,
-            maskKeywordScopeCount, highlightScopeCount);
+            maskKeywordScopeCount, ruleScopeCount);
 
         LogSqliteSpaceWarningIfApplicable(messageCount, "刪除群組");
 
         return new GroupDeletionResult(
-            messageCount, memberCount, anonymousIdentityCount, maskKeywordScopeCount, highlightScopeCount);
+            messageCount, memberCount, anonymousIdentityCount, maskKeywordScopeCount, ruleScopeCount);
     }
 
     /// <summary>分批刪除群組訊息、依需要清空指標，並在結尾清理孤兒 Blob。</summary>

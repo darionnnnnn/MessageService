@@ -275,7 +275,7 @@ AllInOne 模式的訊息也只是在 outbox 裡等，恢復後自動排空，不
 
 ### 批次 ingest（拆機模式的 outbox 排空吞吐）
 
-Edge 端排空 outbox 時預設一次 HTTP 請求送整批（`Outbox:BatchSize` 筆為單位），取代逐筆各自
+Edge 端排空 outbox 時預設一次 HTTP 請求送整批（`Outbox:BatchSize` 筆為單位），不是逐筆各自
 一次 round-trip。Core 端依序落地、回傳逐筆結果（成功／永久拒絕各自標記）；批次中途遇到
 **暫時性失敗**（例如連線中斷）視為整批這次沒處理完，直接讓 outbox 那批整體照退避排程重試——
 已經成功的項目重送是安全的（`IIngestSink` 的冪等保證），不需要逐筆記錄
@@ -318,9 +318,15 @@ Core 則沒有問題（參數預設值就是舊行為）。`startupAgeSeconds`�
   下載失敗會走既有的重試狀態機，proxy 恢復後自動補上。
 - **Edge 設定頁的守門白名單不能從設定頁改**：`EdgeAdmin:AllowedClientIps` 只讀 appsettings。
   把它放進設定頁能改的地方，等於設錯一次就把自己鎖在門外、只能改檔案救回來。
-- **EdgeProxy 不回報心跳**：它不認識 Core、也沒有資料庫，設定頁的「主機狀態」看不到這台。
-  proxy 停機的症狀是「訊息停止進來、LINE Console 的 Verify 失敗」；要主動監控請用外部
-  探測打它的 `/healthz`。轉發鏈中斷本身由主機狀態頁的「最後收到訊息」涵蓋——那條訊號不分
+- **EdgeProxy 不回報心跳，只被別人探測**：它不認識 Core、也沒有資料庫，主機狀態表上沒有
+  屬於它的那一列。`Line:OutboundVia=EdgeProxy` 的主機（Edge，或走 proxy 的 AllInOne）會在
+  每次心跳順帶探測一次 proxy 的 `/proxy-admin/errors`，把「可達與否」與 proxy 的行程啟動時間
+  記在自己那一列的 EdgeProxy 欄位；啟動時間往前跳代表 proxy 被回收或重啟過。探測結果有
+  60 秒快取，拉取拓撲下由每秒一次的 poll 共用同一份，不會變成每秒一次的對外請求。
+  `OutboundVia=Direct` 的拓撲沒有這條探測路徑（那個方向的防火牆本來就不保證開通），
+  欄位固定空白，要主動監控請用外部探測打它的 `/healthz`。
+  proxy 停機的症狀是「訊息停止進來、LINE Console 的 Verify 失敗」。
+  轉發鏈中斷本身由主機狀態頁的「最後收到訊息」涵蓋——那條訊號不分
   斷點在哪一段，只回答「訊息流還活著嗎」，與各主機的 outbox 積壓交叉即可判斷：
   靜默而積壓是 0 代表斷在收 webhook 那台的上游（proxy、LINE Console 設定、憑證），
   靜默而積壓持續增加代表斷在 Edge→Core。
@@ -366,7 +372,7 @@ Core 則沒有問題（參數預設值就是舊行為）。`startupAgeSeconds`�
   `Groups.LastMessageId/At` 是「查 MAX → UPDATE」兩步，兩台交錯會把指標寫成互相覆蓋的舊值。
   要橫向擴充只該擴 Viewer。Viewer 並非純讀：它有刪除群組／刪除歷史訊息的端點，
   多台同時對同一個群組操作沒有互斥（刪除本身冪等，第二台拿到 404）。
-- **outbox 批次排空的吞吐量提升沒有正式量測**：Edge→Core 的 round-trip 從逐筆改成整批，
+- **outbox 批次排空的吞吐量提升沒有正式量測**：Edge→Core 的 round-trip 以整批為單位，
   理論上吞吐量會明顯提升，但目前只有功能面的等價性測試，沒有實際負載下的量測數據。
 - **遮蔽規則快取在拆機部署下有最長 30 秒的漂移窗口**：`MaskingService` 把遮蔽設定與規則
   （顯示模式、關鍵字、別名、個資偵測開關）快取 30 秒在程序記憶體裡，`SettingsController`

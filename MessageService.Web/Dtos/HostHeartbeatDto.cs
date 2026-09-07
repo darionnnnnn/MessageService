@@ -12,4 +12,6 @@ public record HostHeartbeatDto(
     long? OutboxPending,
     double? OutboxOldestAgeSeconds,
     string? EncryptionKeyFingerprint,
-    string? Channel);
+    string? Channel,
+    bool? ProxyReachable,
+    DateTimeOffset? ProxyProcessStartedAt);

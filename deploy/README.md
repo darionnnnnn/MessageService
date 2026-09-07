@@ -29,5 +29,5 @@ JSON，不是格式錯誤。編輯器或 JSON 驗證工具可能會標紅，請�
 
 在目標 Windows Server 上（系統管理員身分）設定 IIS 應用程式集區常駐執行，避免閒置逾時／
 固定間隔回收把背景服務（保留期清除、貼圖內容回填、outbox 排空、媒體下載、頭貼刷新、主機心跳）殺掉。
-用法見指令稿內的 `.EXAMPLE`。這是 applicationHost.config 層級的設定，進不了專案裡的 `web.config`，
+用法見指令稿內的 `.EXAMPLE`。`EdgeProxy` 通常部署成既有站台底下的一個 application，要多帶 `-ApplicationPath "/別名"` 讓設定落在該 application 上（見 `docs/DEPLOYMENT-GUIDE.md` 的 D4／E1c）。這是 applicationHost.config 層級的設定，進不了專案裡的 `web.config`，
 只能用這支指令稿或 IIS 管理員手動設定固化下來。

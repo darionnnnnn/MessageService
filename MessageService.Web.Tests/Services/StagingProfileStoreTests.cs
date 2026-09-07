@@ -132,4 +132,48 @@ public class StagingProfileStoreTests
         var results = await store.GetStaleProfilesAsync(50, DateTimeOffset.UtcNow, CancellationToken.None);
         Assert.Empty(results);
     }
+
+    [Fact]
+    public async Task GetStalenessAsync_DispatchedWithGranularFlags_ReturnsAllFields()
+    {
+        var (store, staging) = Create();
+        var dispatched = new ProfileStaleness(
+            GroupStale: true,
+            MemberStale: true,
+            GroupPictureFetchedUrl: "https://g/pic",
+            MemberPictureFetchedUrl: "https://m/pic",
+            HasGroupPicture: true,
+            HasMemberPicture: false,
+            GroupNameStale: false,
+            MemberNameStale: true,
+            GroupPictureStale: true,
+            MemberPictureStale: false,
+            GroupPictureUrl: "https://g/new_pic",
+            MemberPictureUrl: "https://m/new_pic");
+        staging.Dispatch([new EdgeProfileWorkItem("G1", "U1", dispatched)]);
+
+        var staleness = await store.GetStalenessAsync("G1", "U1", DateTimeOffset.UtcNow, CancellationToken.None);
+
+        Assert.Equal(dispatched, staleness);
+        Assert.False(staleness.GroupNameStale);
+        Assert.True(staleness.MemberNameStale);
+        Assert.True(staleness.GroupPictureStale);
+        Assert.False(staleness.MemberPictureStale);
+        Assert.Equal("https://g/new_pic", staleness.GroupPictureUrl);
+        Assert.Equal("https://m/new_pic", staleness.MemberPictureUrl);
+    }
+
+    [Fact]
+    public void ProfileStaleness_JsonDeserializationWithoutGranularFlags_EffectivePropertiesFallback()
+    {
+        var json = """{"groupStale":true,"memberStale":true}""";
+        var staleness = System.Text.Json.JsonSerializer.Deserialize<ProfileStaleness>(
+            json, new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+
+        Assert.NotNull(staleness);
+        Assert.True(staleness.EffectiveGroupNameStale);
+        Assert.True(staleness.EffectiveMemberNameStale);
+        Assert.True(staleness.EffectiveGroupPictureStale);
+        Assert.True(staleness.EffectiveMemberPictureStale);
+    }
 }

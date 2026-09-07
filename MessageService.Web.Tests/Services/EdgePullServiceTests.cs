@@ -127,13 +127,15 @@ public class EdgePullServiceTests
         IReadOnlyList<long>? readyContentIds = null,
         IReadOnlyList<long>? failedContentIds = null,
         IReadOnlyList<long>? acceptedContentWork = null,
-        IReadOnlyList<EdgeProfileResult>? profileResults = null) =>
+        IReadOnlyList<EdgeProfileResult>? profileResults = null,
+        bool? proxyReachable = null,
+        DateTimeOffset? proxyProcessStartedAt = null) =>
         new(HttpStatusCode.OK)
         {
             Content = JsonContent.Create(new EdgePollResponse(
                 role, machineName, outboxPending, oldestAge, messages ?? [],
                 acceptedContentWork ?? [], readyContentIds ?? [], failedContentIds ?? [],
-                profileResults ?? [])),
+                profileResults ?? [], proxyReachable, proxyProcessStartedAt)),
         };
 
     // === 啟停判斷 ===
@@ -208,6 +210,62 @@ public class EdgePullServiceTests
         Assert.Equal(7, record.Report.OutboxPending);
         Assert.Equal(12.5, record.Report.OutboxOldestAgeSeconds);
         Assert.Null(record.EncryptionKeyFingerprint);
+    }
+
+    [Fact]
+    public async Task PollOnceAsync_WithProxyFields_UpsertsHeartbeatWithProxyFields()
+    {
+        var startedAt = new DateTimeOffset(2026, 9, 4, 8, 30, 0, TimeSpan.Zero);
+        var harness = CreateHarness(_ => PollResponse(
+            outboxPending: 7,
+            oldestAge: 12.5,
+            proxyReachable: true,
+            proxyProcessStartedAt: startedAt));
+
+        await harness.Service.PollOnceAsync(CancellationToken.None);
+
+        var record = Assert.Single(harness.HeartbeatStore.Upserted);
+        Assert.True(record.Report.ProxyReachable);
+        Assert.Equal(startedAt, record.Report.ProxyProcessStartedAt);
+    }
+
+    [Fact]
+    public async Task PollOnceAsync_WithoutProxyFields_UpsertsHeartbeatWithNullProxyFields()
+    {
+        var harness = CreateHarness(_ => PollResponse(outboxPending: 7, oldestAge: 12.5));
+
+        await harness.Service.PollOnceAsync(CancellationToken.None);
+
+        var record = Assert.Single(harness.HeartbeatStore.Upserted);
+        Assert.Null(record.Report.ProxyReachable);
+        Assert.Null(record.Report.ProxyProcessStartedAt);
+    }
+
+    [Fact]
+    public void EdgePollResponse_DeserializeWithoutProxyFields_SetsProxyFieldsToNull()
+    {
+        const string legacyJson = """
+            {
+                "role": "Edge",
+                "machineName": "EDGE01",
+                "outboxPending": 1,
+                "outboxOldestAgeSeconds": 2.5,
+                "messages": [],
+                "acceptedContentWork": [],
+                "readyContentIds": [],
+                "failedContentIds": [],
+                "profileResults": []
+            }
+            """;
+
+        var response = JsonSerializer.Deserialize<EdgePollResponse>(
+            legacyJson, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
+        Assert.NotNull(response);
+        Assert.Equal("Edge", response.Role);
+        Assert.Equal("EDGE01", response.MachineName);
+        Assert.Null(response.ProxyReachable);
+        Assert.Null(response.ProxyProcessStartedAt);
     }
 
     [Theory]

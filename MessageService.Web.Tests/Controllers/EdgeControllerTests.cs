@@ -35,10 +35,23 @@ public class EdgeControllerTests : IDisposable
         _connection.Dispose();
     }
 
+    private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
+    }
+
+    private static EdgeProxyStatusProbe CreateDefaultProbe()
+    {
+        var monitor = new FakeOptionsMonitor<LineOptions>(new LineOptions());
+        var factory = new StubHttpClientFactory(new FakeHttpMessageHandler(_ => new HttpResponseMessage(System.Net.HttpStatusCode.OK)));
+        return new EdgeProxyStatusProbe(factory, monitor, TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<EdgeProxyStatusProbe>.Instance);
+    }
+
     private EdgeController CreateController(
         EdgeContentStaging? staging = null,
         EdgeProfileStaging? profileStaging = null,
-        DeploymentCapabilities? capabilities = null)
+        DeploymentCapabilities? capabilities = null,
+        EdgeProxyStatusProbe? edgeProxyProbe = null)
     {
         return new EdgeController(
             _dbContext,
@@ -48,7 +61,8 @@ public class EdgeControllerTests : IDisposable
             _profileRefreshQueue,
             _downloadQueue,
             OptionsFactory.Create(new DeploymentOptions { Mode = DeploymentMode.Edge }),
-            OptionsFactory.Create(new OutboxOptions()));
+            OptionsFactory.Create(new OutboxOptions()),
+            edgeProxyProbe ?? CreateDefaultProbe());
     }
 
     [Fact]
@@ -128,5 +142,35 @@ public class EdgeControllerTests : IDisposable
         var task = Assert.Single(_profileRefreshQueue.Enqueued);
         Assert.Equal("G1", task.GroupId);
         Assert.Equal("U1", task.UserId);
+    }
+
+    [Fact]
+    public async Task Poll_WithEdgeProxyProbeSuccess_PopulatesProxyFieldsInResponse()
+    {
+        var startTime = new DateTimeOffset(2026, 9, 4, 8, 0, 0, TimeSpan.Zero);
+        var responseJson = $$"""{"machineName":"proxy-box","processStartTimeUtc":"{{startTime:O}}","entries":[]}""";
+        var handler = new FakeHttpMessageHandler(_ => new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent(responseJson, System.Text.Encoding.UTF8, "application/json")
+        });
+        var options = new LineOptions
+        {
+            OutboundVia = LineOutboundVia.EdgeProxy,
+            OutboundProxyBaseUrl = "http://192.0.2.10/MSLine"
+        };
+        var monitor = new FakeOptionsMonitor<LineOptions>(options);
+        var probe = new EdgeProxyStatusProbe(
+            new StubHttpClientFactory(handler),
+            monitor,
+            TimeProvider.System,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<EdgeProxyStatusProbe>.Instance);
+
+        var controller = CreateController(edgeProxyProbe: probe);
+        var actionResult = await controller.Poll();
+        var okResult = Assert.IsType<OkObjectResult>(actionResult.Result);
+        var response = Assert.IsType<EdgePollResponse>(okResult.Value);
+
+        Assert.True(response.ProxyReachable);
+        Assert.Equal(startTime, response.ProxyProcessStartedAt);
     }
 }

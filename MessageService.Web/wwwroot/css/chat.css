@@ -1487,3 +1487,111 @@ html.highlight-flowing .bubble.highlighted:not(.sticker) {
     color: #dc3545;
 }
 
+
+/* === 訊息合併 === */
+/* 合併列刻意不套 .message-row：那個 class 有一整套逐列處理的迴圈（高亮重算、搜尋上色、
+   Pending 內容更新）都假設「一列一則訊息、一個 data-message-id」 */
+.merged-row {
+    display: flex;
+    align-items: center;
+    gap: .5em;
+    width: fit-content;
+    max-width: 100%;
+    margin: .25em 0 .25em 3.2em;
+    padding: .35em .8em;
+    border: 1px solid var(--bs-border-color, #dee2e6);
+    border-radius: 999px;
+    background: var(--merged-row-bg, #fff);
+    color: inherit;
+    font-size: inherit;
+    cursor: pointer;
+    text-align: left;
+}
+
+.merged-row:hover,
+.merged-row:focus-visible {
+    background: var(--merged-row-hover-bg, #f1f3f5);
+}
+
+.merged-keyword {
+    font-weight: 600;
+}
+
+.merged-count {
+    padding: .05em .5em;
+    border-radius: 999px;
+    background: var(--merged-count-bg, #e9ecef);
+    font-size: .85em;
+    white-space: nowrap;
+}
+
+.merged-names {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--bs-secondary-color, #6c757d);
+    font-size: .9em;
+}
+
+/* 高亮沿用泡泡那一套變數，被合併起來的重要訊息才不會失去提示 */
+.merged-row.highlighted {
+    border-color: transparent;
+    background-image: var(--highlight-gradient);
+    box-shadow: var(--highlight-glow);
+}
+
+/* 展開視窗：並排，一次盡量多則 */
+.merged-modal-body {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(16em, 1fr));
+    gap: .75em;
+}
+
+.merged-card {
+    display: flex;
+    flex-direction: column;
+    gap: .35em;
+    padding: .6em .75em;
+    border: 1px solid var(--bs-border-color, #dee2e6);
+    border-radius: .5em;
+    overflow-wrap: anywhere;
+}
+
+.merged-card.highlighted {
+    border-color: transparent;
+    background-image: var(--highlight-gradient);
+    box-shadow: var(--highlight-glow);
+}
+
+/* 從搜尋跳轉進來時標出是哪一則 */
+.merged-card.focused {
+    outline: 2px solid var(--bs-primary, #0d6efd);
+    outline-offset: 1px;
+}
+
+.merged-card-head {
+    display: flex;
+    align-items: center;
+    gap: .4em;
+}
+
+.merged-card-avatar {
+    width: 1.6em;
+    height: 1.6em;
+    flex: 0 0 auto;
+    font-size: .8em;
+}
+
+.merged-card-name {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.merged-card-time {
+    margin-left: auto;
+    color: var(--bs-secondary-color, #6c757d);
+    font-size: .8em;
+    white-space: nowrap;
+}

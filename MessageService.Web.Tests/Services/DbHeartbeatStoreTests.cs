@@ -146,4 +146,45 @@ public class DbHeartbeatStoreTests : IDisposable
         var pulled = await dbContext.HostHeartbeats.AsNoTracking().SingleAsync(h => h.MachineName == "edge-1");
         Assert.Equal(HeartbeatChannel.Pull, pulled.Channel);
     }
+
+    [Fact]
+    public async Task UpsertAsync_WithProxyStatus_PersistsProxyFields()
+    {
+        using var scope = _provider.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
+        var store = CreateStore(dbContext);
+
+        var startedAt = new DateTimeOffset(2026, 9, 4, 8, 0, 0, TimeSpan.Zero);
+        var report = new HeartbeatReport(10, 5.0, ProxyReachable: true, ProxyProcessStartedAt: startedAt);
+        await store.UpsertAsync("Edge", "edge-proxy-1", report, null, HeartbeatChannel.Push, CancellationToken.None);
+
+        var row = await dbContext.HostHeartbeats.AsNoTracking().SingleAsync(h => h.Role == "Edge" && h.MachineName == "edge-proxy-1");
+        Assert.True(row.ProxyReachable);
+        Assert.Equal(startedAt, row.ProxyProcessStartedAt);
+
+        // 驗證更新為 false 與新的啟動時間
+        var newStartedAt = startedAt.AddHours(1);
+        var updatedReport = new HeartbeatReport(10, 5.0, ProxyReachable: false, ProxyProcessStartedAt: newStartedAt);
+        await store.UpsertAsync("Edge", "edge-proxy-1", updatedReport, null, HeartbeatChannel.Push, CancellationToken.None);
+
+        var updatedRow = await dbContext.HostHeartbeats.AsNoTracking().SingleAsync(h => h.Role == "Edge" && h.MachineName == "edge-proxy-1");
+        Assert.False(updatedRow.ProxyReachable);
+        Assert.Equal(newStartedAt, updatedRow.ProxyProcessStartedAt);
+    }
+
+    [Fact]
+    public async Task UpsertAsync_WithoutProxyStatus_LeavesProxyFieldsNull()
+    {
+        using var scope = _provider.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
+        var store = CreateStore(dbContext);
+
+        // 使用預設值（不傳 ProxyReachable 與 ProxyProcessStartedAt）
+        var report = new HeartbeatReport(3, 1.5);
+        await store.UpsertAsync("Core", "host-default", report, "key1234", HeartbeatChannel.Push, CancellationToken.None);
+
+        var row = await dbContext.HostHeartbeats.AsNoTracking().SingleAsync(h => h.Role == "Core" && h.MachineName == "host-default");
+        Assert.Null(row.ProxyReachable);
+        Assert.Null(row.ProxyProcessStartedAt);
+    }
 }

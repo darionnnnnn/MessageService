@@ -24,14 +24,27 @@ public class DbProfileStore(MessageDbContext dbContext, FieldCipher cipher, ILog
             })
             .FirstOrDefaultAsync(cancellationToken);
 
-        var groupStale = group is null
-            || IsStale(group.UpdatedAt, group.PictureUrl, group.PictureFetchedUrl, cutoff);
+        var (groupNameStale, groupPictureStale) = EvaluateStaleness(
+            group is not null, group?.UpdatedAt ?? default, group?.PictureUrl, group?.PictureFetchedUrl, cutoff);
+        var groupStale = groupNameStale || groupPictureStale;
         var groupFetchedUrl = group?.PictureFetchedUrl;
         var hasGroupPicture = group?.HasPicture ?? false;
 
         if (userId is null)
         {
-            return new ProfileStaleness(groupStale, false, groupFetchedUrl, null, hasGroupPicture, false);
+            return new ProfileStaleness(
+                groupStale,
+                false,
+                groupFetchedUrl,
+                null,
+                hasGroupPicture,
+                false,
+                groupNameStale,
+                false,
+                groupPictureStale,
+                false,
+                group?.PictureUrl,
+                null);
         }
 
         var member = await dbContext.GroupMembers
@@ -45,25 +58,42 @@ public class DbProfileStore(MessageDbContext dbContext, FieldCipher cipher, ILog
             })
             .FirstOrDefaultAsync(cancellationToken);
 
-        var memberStale = member is null
-            || IsStale(member.UpdatedAt, member.PictureUrl, member.PictureFetchedUrl, cutoff);
-        return new ProfileStaleness(groupStale, memberStale, groupFetchedUrl, member?.PictureFetchedUrl, hasGroupPicture, member?.HasPicture ?? false);
+        var (memberNameStale, memberPictureStale) = EvaluateStaleness(
+            member is not null, member?.UpdatedAt ?? default, member?.PictureUrl, member?.PictureFetchedUrl, cutoff);
+        var memberStale = memberNameStale || memberPictureStale;
+        return new ProfileStaleness(
+            groupStale,
+            memberStale,
+            groupFetchedUrl,
+            member?.PictureFetchedUrl,
+            hasGroupPicture,
+            member?.HasPicture ?? false,
+            groupNameStale,
+            memberNameStale,
+            groupPictureStale,
+            memberPictureStale,
+            group?.PictureUrl,
+            member?.PictureUrl);
     }
 
-    /// <summary>除了 TTL，只要 LINE 回傳的 PictureUrl 與我們成功抓取或記錄過的 PictureFetchedUrl 不同，
-    /// 就視為過期需要重新抓取。
-    ///
-    /// 為什麼不檢查「是否有圖」：成員換頭貼後 PictureUrl 為新網址，但若下載暫時失敗，
-    /// 名稱仍會寫入且 UpdatedAt 會被推到現在；此時舊的 blob 仍在，若檢查 hasPicture 會讓缺圖子句
-    /// 被短路而判定「不過期」，導致畫面上要等滿 RefreshAfter（預設 7 天）才會換成新頭貼。
-    /// 因此改為只要 PictureUrl 與 PictureFetchedUrl 不同即算過期。
-    /// 永久失敗的情況（例如檔案超過上限或 404）會將 PictureFetchedUrl 標記為該網址，
-    /// 仍由 PictureFetchedUrl == PictureUrl 擋住，不會變成無限重抓。</summary>
-    private static bool IsStale(
-        DateTimeOffset updatedAt, string? pictureUrl, string? pictureFetchedUrl, DateTimeOffset cutoff) =>
-        updatedAt < cutoff
-        || (!string.IsNullOrWhiteSpace(pictureUrl)
-            && !string.Equals(pictureUrl, pictureFetchedUrl, StringComparison.Ordinal));
+    /// <summary>
+    /// 名稱／圖檔過期判定：
+    /// - 名稱過期 = 列不存在，或 UpdatedAt &lt; cutoff。
+    /// - 圖檔過期 = 列不存在且 PictureUrl 非空，或
+    ///   （PictureUrl 非空 且 PictureUrl != PictureFetchedUrl），或
+    ///   （UpdatedAt &lt; cutoff 且 PictureUrl 非空）。
+    ///   沒有頭貼網址就沒有圖檔可過期（一律 false）。
+    /// </summary>
+    private static (bool NameStale, bool PictureStale) EvaluateStaleness(
+        bool exists, DateTimeOffset updatedAt, string? pictureUrl, string? pictureFetchedUrl, DateTimeOffset cutoff)
+    {
+        var nameStale = !exists || updatedAt < cutoff;
+        var pictureStale = !string.IsNullOrWhiteSpace(pictureUrl)
+            && (!exists
+                || updatedAt < cutoff
+                || !string.Equals(pictureUrl, pictureFetchedUrl, StringComparison.Ordinal));
+        return (nameStale, pictureStale);
+    }
 
     public async Task<IReadOnlyList<ProfileRefreshTask>> GetStaleProfilesAsync(
         int max, DateTimeOffset cutoff, CancellationToken cancellationToken)
@@ -73,7 +103,7 @@ public class DbProfileStore(MessageDbContext dbContext, FieldCipher cipher, ILog
             return [];
         }
 
-        // 條件必須與 IsStale 對齊：那裡刻意不看「有沒有圖」，因為換了頭貼但新圖下載失敗時
+        // 條件必須與 EvaluateStaleness 對齊：那裡刻意不看「有沒有圖」，因為換了頭貼但新圖下載失敗時
         // 舊圖還在，看圖會讓這種情況被短路成「不過期」——正是本輪要修的情境。
         // 另外只挑側欄看得見的群組（LastMessageId 非 null）：bot 已被踢出或訊息被保留期清光的
         // 殭屍群組 UpdatedAt 永遠最舊，會排在最前面把名額吃光，讓真正需要刷新的永遠輪不到
@@ -85,32 +115,61 @@ public class DbProfileStore(MessageDbContext dbContext, FieldCipher cipher, ILog
                         && (g.PictureFetchedUrl == null || g.PictureFetchedUrl != g.PictureUrl))))
             .OrderBy(g => g.UpdatedAt)
             .Take(groupQuota)
-            .Select(g => g.GroupId)
+            .Select(g => new
+            {
+                g.GroupId,
+                g.UpdatedAt,
+                g.PictureUrl,
+                g.PictureFetchedUrl
+            })
             .ToListAsync(cancellationToken);
 
         // 群組用不完的名額才讓給成員，但群組先被保證只吃一半，成員不會被餓死
         var remaining = max - candidateGroups.Count;
-        List<(string GroupId, string UserId)> candidateMembers = [];
+        var results = new List<ProfileRefreshTask>(candidateGroups.Count + (remaining > 0 ? remaining : 0));
+        foreach (var g in candidateGroups)
+        {
+            var (nameStale, pictureStale) = EvaluateStaleness(true, g.UpdatedAt, g.PictureUrl, g.PictureFetchedUrl, cutoff);
+            if (pictureStale && !nameStale)
+            {
+                results.Add(new ProfileRefreshTask(g.GroupId, null, ProfileRefreshPhase.Picture, g.PictureUrl));
+            }
+            else
+            {
+                results.Add(new ProfileRefreshTask(g.GroupId, null, ProfileRefreshPhase.Name, null));
+            }
+        }
+
         if (remaining > 0)
         {
-            candidateMembers = await dbContext.GroupMembers
+            var candidateMembers = await dbContext.GroupMembers
                 .Where(m => m.UpdatedAt < cutoff
                     || (!string.IsNullOrWhiteSpace(m.PictureUrl)
                         && (m.PictureFetchedUrl == null || m.PictureFetchedUrl != m.PictureUrl)))
                 .OrderBy(m => m.UpdatedAt)
                 .Take(remaining)
-                .Select(m => new ValueTuple<string, string>(m.GroupId, m.UserId))
+                .Select(m => new
+                {
+                    m.GroupId,
+                    m.UserId,
+                    m.UpdatedAt,
+                    m.PictureUrl,
+                    m.PictureFetchedUrl
+                })
                 .ToListAsync(cancellationToken);
-        }
 
-        var results = new List<ProfileRefreshTask>(candidateGroups.Count + candidateMembers.Count);
-        foreach (var groupId in candidateGroups)
-        {
-            results.Add(new ProfileRefreshTask(groupId, null));
-        }
-        foreach (var (groupId, userId) in candidateMembers)
-        {
-            results.Add(new ProfileRefreshTask(groupId, userId));
+            foreach (var m in candidateMembers)
+            {
+                var (nameStale, pictureStale) = EvaluateStaleness(true, m.UpdatedAt, m.PictureUrl, m.PictureFetchedUrl, cutoff);
+                if (pictureStale && !nameStale)
+                {
+                    results.Add(new ProfileRefreshTask(m.GroupId, m.UserId, ProfileRefreshPhase.Picture, m.PictureUrl));
+                }
+                else
+                {
+                    results.Add(new ProfileRefreshTask(m.GroupId, m.UserId, ProfileRefreshPhase.Name, null));
+                }
+            }
         }
 
         return results;
@@ -131,6 +190,13 @@ public class DbProfileStore(MessageDbContext dbContext, FieldCipher cipher, ILog
     private async Task ApplyGroupUpsertAsync(string groupId, GroupSummary summary, CancellationToken cancellationToken)
     {
         var existing = await dbContext.Groups.FindAsync([groupId], cancellationToken);
+        if (existing is null && string.IsNullOrWhiteSpace(summary.GroupName))
+        {
+            // 只帶圖檔、沒有名稱的 upsert 是圖檔階段送來的：這一列在名稱階段之後被刪掉了
+            // （使用者從檢視端刪群組）。這時建列會生出一個沒有名字、也不會再出現在側欄的殭屍群組，
+            // 直接放棄比較對；下一則訊息落地會重新走完整的名稱階段
+            return;
+        }
         if (existing is null)
         {
             var entity = new Group
@@ -200,6 +266,11 @@ public class DbProfileStore(MessageDbContext dbContext, FieldCipher cipher, ILog
     private async Task ApplyMemberUpsertAsync(string groupId, string userId, MemberProfile profile, CancellationToken cancellationToken)
     {
         var existing = await dbContext.GroupMembers.FindAsync([groupId, userId], cancellationToken);
+        if (existing is null && string.IsNullOrWhiteSpace(profile.DisplayName))
+        {
+            // 同上：成員列被刪（刪群組會連成員快取一起刪）後才輪到圖檔階段，不建無名成員
+            return;
+        }
         if (existing is null)
         {
             var entity = new GroupMember

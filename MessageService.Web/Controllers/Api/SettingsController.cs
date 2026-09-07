@@ -6,6 +6,7 @@ using MessageService.Web.Dtos;
 using MessageService.Web.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace MessageService.Web.Controllers.Api;
@@ -19,7 +20,8 @@ public class SettingsController(
     IMaskingService maskingService,
     IOptions<HeartbeatOptions> heartbeatOptions,
     IOptions<MonitoringOptions> monitoringOptions,
-    DatabaseStartupDecision databaseStartupDecision)
+    DatabaseStartupDecision databaseStartupDecision,
+    ILogger<SettingsController> logger)
     : ControllerBase
 {
     // 只有本機這台主機的救場狀態（見 DatabaseStartupDecision 的單例說明：只在啟動時決定一次，
@@ -183,6 +185,7 @@ public class SettingsController(
         dbContext.MaskKeywords.Add(keyword);
         await dbContext.SaveChangesAsync(cancellationToken);
         maskingService.InvalidateCache();
+        LogAudit("新增", nameof(MaskKeyword), keyword.Keyword, keyword.ApplyToAllGroups, keyword.Groups.Count);
 
         return Ok(ToDto(keyword));
     }
@@ -214,13 +217,16 @@ public class SettingsController(
 
         await dbContext.SaveChangesAsync(cancellationToken);
         maskingService.InvalidateCache();
+        LogAudit("更新", nameof(MaskKeyword), keyword.Keyword, keyword.ApplyToAllGroups, keyword.Groups.Count);
         return NoContent();
     }
 
     [HttpDelete("keywords/{id:int}")]
     public async Task<IActionResult> DeleteKeyword(int id, CancellationToken cancellationToken)
     {
-        var keyword = await dbContext.MaskKeywords.FirstOrDefaultAsync(k => k.Id == id, cancellationToken);
+        var keyword = await dbContext.MaskKeywords
+            .Include(k => k.Groups)
+            .FirstOrDefaultAsync(k => k.Id == id, cancellationToken);
         if (keyword is null)
         {
             return NotFound();
@@ -229,6 +235,7 @@ public class SettingsController(
         dbContext.MaskKeywords.Remove(keyword);
         await dbContext.SaveChangesAsync(cancellationToken);
         maskingService.InvalidateCache();
+        LogAudit("刪除", nameof(MaskKeyword), keyword.Keyword, keyword.ApplyToAllGroups, keyword.Groups.Count);
         return NoContent();
     }
 
@@ -298,7 +305,8 @@ public class SettingsController(
 
         return Ok(rows.Select(h => new HostHeartbeatDto(
             h.Role, h.MachineName, h.LastSeenAt, ComputeStatus(now - h.LastSeenAt, interval),
-            h.OutboxPending, h.OutboxOldestAgeSeconds, h.EncryptionKeyFingerprint, h.Channel)).ToList());
+            h.OutboxPending, h.OutboxOldestAgeSeconds, h.EncryptionKeyFingerprint, h.Channel,
+            h.ProxyReachable, h.ProxyProcessStartedAt)).ToList());
     }
 
     [HttpGet("message-flow")]
@@ -347,138 +355,157 @@ public class SettingsController(
         return NoContent();
     }
 
-    // === 訊息高亮（作業 B-1）===
+    // === 檢視端規則（作業 A-2）===
 
-    [HttpGet("highlight-keywords")]
-    public async Task<ActionResult<List<HighlightKeywordDto>>> GetHighlightKeywords(CancellationToken cancellationToken)
+    [HttpGet("rules")]
+    public async Task<ActionResult<List<ViewerRuleDto>>> GetRules(CancellationToken cancellationToken)
     {
-        var keywords = await LoadHighlightKeywordDtosAsync(cancellationToken);
-        return Ok(keywords);
+        var rules = await LoadViewerRuleDtosAsync(cancellationToken);
+        return Ok(rules);
     }
 
-    [HttpPost("highlight-keywords")]
-    public async Task<ActionResult<HighlightKeywordDto>> CreateHighlightKeyword(
-        [FromBody] UpsertHighlightKeywordDto dto, CancellationToken cancellationToken)
+    [HttpPost("rules")]
+    public async Task<ActionResult<ViewerRuleDto>> CreateRule(
+        [FromBody] UpsertViewerRuleDto dto, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(dto.Keyword))
+        if (!Enum.IsDefined(dto.Kind))
         {
-            return BadRequest("Keyword is required.");
+            return BadRequest("Invalid rule kind.");
         }
 
-        var keyword = new HighlightKeyword
+        var isUser = IsUserRule(dto.Kind);
+        if (isUser)
         {
-            Keyword = dto.Keyword,
+            if (string.IsNullOrWhiteSpace(dto.UserId))
+            {
+                return BadRequest("UserId is required.");
+            }
+
+            var userId = dto.UserId.Trim();
+            var query = dbContext.ViewerRules
+                .Include(r => r.Groups)
+                .Where(r => r.Kind == dto.Kind && r.UserId == userId);
+
+            ViewerRule? existing;
+            if (dto.ApplyToAllGroups)
+            {
+                existing = await query.FirstOrDefaultAsync(r => r.ApplyToAllGroups, cancellationToken);
+            }
+            else
+            {
+                var targetGroupIds = (dto.GroupIds ?? []).Distinct().ToHashSet();
+                var candidates = await query.Where(r => !r.ApplyToAllGroups).ToListAsync(cancellationToken);
+                existing = candidates.FirstOrDefault(r => r.Groups.Select(g => g.GroupId).ToHashSet().SetEquals(targetGroupIds));
+            }
+
+            // 人員類維持冪等：同 Kind + 同 UserId + 同範圍（ApplyToAllGroups 與 GroupIds 完全相同）已存在時，回既有那一列、不新增
+            if (existing is not null)
+            {
+                var existingDtos = await LoadViewerRuleDtosAsync(cancellationToken);
+                return Ok(existingDtos.First(r => r.Id == existing.Id));
+            }
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(dto.Keyword))
+            {
+                return BadRequest("Keyword is required.");
+            }
+        }
+
+        if (!HasUsableScope(dto))
+        {
+            return BadRequest("ApplyToAllGroups is false but no GroupIds were provided.");
+        }
+
+        var rule = new ViewerRule
+        {
+            Kind = dto.Kind,
+            Keyword = isUser ? null : dto.Keyword!.Trim(),
+            UserId = isUser ? dto.UserId!.Trim() : null,
             ApplyToAllGroups = dto.ApplyToAllGroups
         };
-        ApplyHighlightGroupSelection(keyword, dto);
+        ApplyRuleGroupSelection(rule, dto);
 
-        dbContext.HighlightKeywords.Add(keyword);
+        dbContext.ViewerRules.Add(rule);
         await dbContext.SaveChangesAsync(cancellationToken);
+        maskingService.InvalidateCache();
+        LogAudit("新增", rule.Kind.ToString(), (rule.Keyword ?? rule.UserId)!, rule.ApplyToAllGroups, rule.Groups.Count);
 
-        return Ok(ToHighlightKeywordDto(keyword));
+        var all = await LoadViewerRuleDtosAsync(cancellationToken);
+        return Ok(all.First(r => r.Id == rule.Id));
     }
 
-    [HttpPut("highlight-keywords/{id:int}")]
-    public async Task<ActionResult<HighlightKeywordDto>> UpdateHighlightKeyword(
-        int id, [FromBody] UpsertHighlightKeywordDto dto, CancellationToken cancellationToken)
+    [HttpPut("rules/{id:int}")]
+    public async Task<ActionResult<ViewerRuleDto>> UpdateRule(
+        int id, [FromBody] UpsertViewerRuleDto dto, CancellationToken cancellationToken)
     {
+        if (!Enum.IsDefined(dto.Kind))
+        {
+            return BadRequest("Invalid rule kind.");
+        }
+
+        var rule = await dbContext.ViewerRules
+            .Include(r => r.Groups)
+            .FirstOrDefaultAsync(r => r.Id == id, cancellationToken);
+
+        if (rule is null)
+        {
+            return NotFound();
+        }
+
+        if (rule.Kind != dto.Kind)
+        {
+            return BadRequest("Kind cannot be changed.");
+        }
+
+        if (IsUserRule(rule.Kind))
+        {
+            return BadRequest("User rules cannot be updated via PUT.");
+        }
+
         if (string.IsNullOrWhiteSpace(dto.Keyword))
         {
             return BadRequest("Keyword is required.");
         }
 
-        var keyword = await dbContext.HighlightKeywords
-            .Include(k => k.Groups)
-            .FirstOrDefaultAsync(k => k.Id == id, cancellationToken);
-
-        if (keyword is null)
+        if (!HasUsableScope(dto))
         {
-            return NotFound();
+            return BadRequest("ApplyToAllGroups is false but no GroupIds were provided.");
         }
 
-        keyword.Keyword = dto.Keyword;
-        keyword.ApplyToAllGroups = dto.ApplyToAllGroups;
-        dbContext.HighlightKeywordGroups.RemoveRange(keyword.Groups);
-        keyword.Groups.Clear();
-        ApplyHighlightGroupSelection(keyword, dto);
+        rule.Keyword = dto.Keyword.Trim();
+        rule.ApplyToAllGroups = dto.ApplyToAllGroups;
+        dbContext.ViewerRuleGroups.RemoveRange(rule.Groups);
+        rule.Groups.Clear();
+        ApplyRuleGroupSelection(rule, dto);
 
         await dbContext.SaveChangesAsync(cancellationToken);
-        return Ok(ToHighlightKeywordDto(keyword));
+        maskingService.InvalidateCache();
+        LogAudit("更新", rule.Kind.ToString(), rule.Keyword, rule.ApplyToAllGroups, rule.Groups.Count);
+
+        var all = await LoadViewerRuleDtosAsync(cancellationToken);
+        return Ok(all.First(r => r.Id == rule.Id));
     }
 
-    [HttpDelete("highlight-keywords/{id:int}")]
-    public async Task<IActionResult> DeleteHighlightKeyword(int id, CancellationToken cancellationToken)
+    [HttpDelete("rules/{id:int}")]
+    public async Task<IActionResult> DeleteRule(int id, CancellationToken cancellationToken)
     {
-        var keyword = await dbContext.HighlightKeywords.FirstOrDefaultAsync(k => k.Id == id, cancellationToken);
-        if (keyword is null)
+        var rule = await dbContext.ViewerRules
+            .Include(r => r.Groups)
+            .FirstOrDefaultAsync(r => r.Id == id, cancellationToken);
+
+        if (rule is null)
         {
             return NotFound();
         }
 
-        dbContext.HighlightKeywords.Remove(keyword);
+        dbContext.ViewerRules.Remove(rule);
         await dbContext.SaveChangesAsync(cancellationToken);
+        maskingService.InvalidateCache();
+        LogAudit("刪除", rule.Kind.ToString(), (rule.Keyword ?? rule.UserId)!, rule.ApplyToAllGroups, rule.Groups.Count);
+
         return NoContent();
-    }
-
-    [HttpGet("highlight-users")]
-    public async Task<ActionResult<List<HighlightUserDto>>> GetHighlightUsers(CancellationToken cancellationToken)
-    {
-        var users = await LoadHighlightUserDtosAsync(cancellationToken);
-        return Ok(users);
-    }
-
-    [HttpPost("highlight-users")]
-    public async Task<ActionResult<HighlightUserDto>> CreateHighlightUser(
-        [FromBody] UpsertHighlightUserDto dto, CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(dto.UserId))
-        {
-            return BadRequest("UserId is required.");
-        }
-
-        var existing = await dbContext.HighlightUsers
-            .FirstOrDefaultAsync(
-                u => u.UserId == dto.UserId && (dto.GroupId == null ? u.GroupId == null : u.GroupId == dto.GroupId),
-                cancellationToken);
-
-        if (existing is not null)
-        {
-            var existingDto = await ResolveHighlightUserDtoAsync(existing, cancellationToken);
-            return Ok(existingDto);
-        }
-
-        var user = new HighlightUser
-        {
-            UserId = dto.UserId,
-            GroupId = dto.GroupId
-        };
-        dbContext.HighlightUsers.Add(user);
-        await dbContext.SaveChangesAsync(cancellationToken);
-
-        var createdDto = await ResolveHighlightUserDtoAsync(user, cancellationToken);
-        return Ok(createdDto);
-    }
-
-    [HttpDelete("highlight-users/{id:int}")]
-    public async Task<IActionResult> DeleteHighlightUser(int id, CancellationToken cancellationToken)
-    {
-        var user = await dbContext.HighlightUsers.FirstOrDefaultAsync(u => u.Id == id, cancellationToken);
-        if (user is null)
-        {
-            return NotFound();
-        }
-
-        dbContext.HighlightUsers.Remove(user);
-        await dbContext.SaveChangesAsync(cancellationToken);
-        return NoContent();
-    }
-
-    [HttpGet("highlight-rules")]
-    public async Task<ActionResult<HighlightRulesDto>> GetHighlightRules(CancellationToken cancellationToken)
-    {
-        var keywords = await LoadHighlightKeywordDtosAsync(cancellationToken);
-        var users = await LoadHighlightUserDtosAsync(cancellationToken);
-        return Ok(new HighlightRulesDto(keywords, users));
     }
 
     private static string ComputeStatus(TimeSpan age, TimeSpan interval)
@@ -507,18 +534,15 @@ public class SettingsController(
         keyword.Id, keyword.Keyword, keyword.Replacement, keyword.ApplyToAllGroups,
         keyword.Groups.Select(g => g.GroupId).ToList());
 
-    private async Task<List<HighlightKeywordDto>> LoadHighlightKeywordDtosAsync(CancellationToken cancellationToken)
-    {
-        var keywords = await dbContext.HighlightKeywords
-            .AsNoTracking()
-            .Include(k => k.Groups)
-            .OrderBy(k => k.Id)
-            .ToListAsync(cancellationToken);
+    private static bool IsUserRule(ViewerRuleKind kind) =>
+        kind is ViewerRuleKind.HighlightUser or ViewerRuleKind.HideUser;
 
-        return keywords.Select(ToHighlightKeywordDto).ToList();
-    }
+    // 「非全部群組」卻一個群組都沒選的規則永遠不會命中任何訊息——是死規則，
+    // 而且刪群組時的清理會把它當成「範圍被清空」一起刪掉。在入口就擋下，不讓它被建出來
+    private static bool HasUsableScope(UpsertViewerRuleDto dto) =>
+        dto.ApplyToAllGroups || (dto.GroupIds is { } ids && ids.Any(id => !string.IsNullOrWhiteSpace(id)));
 
-    private static void ApplyHighlightGroupSelection(HighlightKeyword keyword, UpsertHighlightKeywordDto dto)
+    private static void ApplyRuleGroupSelection(ViewerRule rule, UpsertViewerRuleDto dto)
     {
         if (dto.ApplyToAllGroups || dto.GroupIds is null)
         {
@@ -527,27 +551,50 @@ public class SettingsController(
 
         foreach (var groupId in dto.GroupIds.Distinct())
         {
-            keyword.Groups.Add(new HighlightKeywordGroup { GroupId = groupId });
+            rule.Groups.Add(new ViewerRuleGroup { GroupId = groupId });
         }
     }
 
-    private static HighlightKeywordDto ToHighlightKeywordDto(HighlightKeyword keyword) => new(
-        keyword.Id,
-        keyword.Keyword,
-        keyword.ApplyToAllGroups,
-        keyword.Groups.Select(g => g.GroupId).ToList());
-
-    private async Task<List<HighlightUserDto>> LoadHighlightUserDtosAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// 載入所有檢視端規則並組裝 DTO。依 Kind 再依 Id 排序。
+    /// 人員類規則的名稱與群組名稱解析在此批次完成，不每列各查一次資料庫；
+    /// 匿名模式回代號、不觸發新的代號指派。
+    /// ViewerRules 是使用者手動維護的小表，整批載入的成本遠低於維護多份會漂移的解析邏輯。
+    /// </summary>
+    private async Task<List<ViewerRuleDto>> LoadViewerRuleDtosAsync(CancellationToken cancellationToken)
     {
-        var users = await dbContext.HighlightUsers
+        var rules = await dbContext.ViewerRules
             .AsNoTracking()
-            .OrderBy(u => u.Id)
+            .Include(r => r.Groups)
+            .OrderBy(r => r.Kind)
+            .ThenBy(r => r.Id)
             .ToListAsync(cancellationToken);
 
-        if (users.Count == 0)
+        if (rules.Count == 0)
         {
             return [];
         }
+
+        var userRules = rules.Where(r => IsUserRule(r.Kind)).ToList();
+        if (userRules.Count == 0)
+        {
+            return rules.Select(r => new ViewerRuleDto(
+                r.Id,
+                r.Kind,
+                r.Keyword,
+                null,
+                r.ApplyToAllGroups,
+                r.Groups.Select(g => g.GroupId).ToList(),
+                null,
+                null)).ToList();
+        }
+
+        var users = userRules.Select(r => new
+        {
+            r.Id,
+            UserId = r.UserId ?? string.Empty,
+            GroupId = r.ApplyToAllGroups ? null : r.Groups.FirstOrDefault()?.GroupId
+        }).ToList();
 
         var userIds = users.Select(u => u.UserId).Distinct().ToList();
         var groupIds = users.Where(u => u.GroupId != null).Select(u => u.GroupId!).Distinct().ToList();
@@ -588,7 +635,7 @@ public class SettingsController(
             }
         }
 
-        var result = new List<HighlightUserDto>(users.Count);
+        var userResolved = new Dictionary<int, (string DisplayName, string? GroupName)>(users.Count);
         foreach (var user in users)
         {
             string? groupName = null;
@@ -620,18 +667,52 @@ public class SettingsController(
                 displayName = targetMember?.DisplayName ?? user.UserId;
             }
 
-            result.Add(new HighlightUserDto(user.Id, user.UserId, user.GroupId, displayName, groupName));
+            userResolved[user.Id] = (displayName, groupName);
+        }
+
+        var result = new List<ViewerRuleDto>(rules.Count);
+        foreach (var rule in rules)
+        {
+            if (IsUserRule(rule.Kind))
+            {
+                var (displayName, groupName) = userResolved[rule.Id];
+                result.Add(new ViewerRuleDto(
+                    rule.Id,
+                    rule.Kind,
+                    null,
+                    rule.UserId,
+                    rule.ApplyToAllGroups,
+                    rule.Groups.Select(g => g.GroupId).ToList(),
+                    displayName,
+                    groupName));
+            }
+            else
+            {
+                result.Add(new ViewerRuleDto(
+                    rule.Id,
+                    rule.Kind,
+                    rule.Keyword,
+                    null,
+                    rule.ApplyToAllGroups,
+                    rule.Groups.Select(g => g.GroupId).ToList(),
+                    null,
+                    null));
+            }
         }
 
         return result;
     }
 
-    /// <summary>單筆高亮人員的 DTO 解析。名稱與群組名的解析規則只在
-    /// <see cref="LoadHighlightUserDtosAsync"/> 寫一份，這裡直接複用後挑出目標那一筆——
-    /// HighlightUsers 是使用者手動維護的小表，整批載入的成本遠低於維護兩份會漂移的解析邏輯。</summary>
-    private async Task<HighlightUserDto> ResolveHighlightUserDtoAsync(HighlightUser user, CancellationToken cancellationToken)
+    /// <summary>刪除或變更是敏感操作，而且這個站台沒有登入機制（守衛只有 IP 白名單），
+    /// 所以稽核記錄只剩來源 IP 這一項可用。取不到時記 unknown，不要讓記 log 失敗連累操作。</summary>
+    private string DescribeClient()
+        => HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+
+    private void LogAudit(string action, string kind, string value, bool applyToAllGroups, int groupCount)
     {
-        var all = await LoadHighlightUserDtosAsync(cancellationToken);
-        return all.First(u => u.Id == user.Id);
+        var scope = applyToAllGroups ? "全部群組" : $"{groupCount} 個群組";
+        logger.LogInformation(
+            "設定變更 [{Action}] 種類: {Kind}, 值: {Value}, 範圍: {Scope}, 來源 IP: {ClientIp}",
+            action, kind, value, scope, DescribeClient());
     }
 }

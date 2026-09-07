@@ -677,4 +677,605 @@ public class GroupsControllerTests : IDisposable
         Assert.False(u2.ProfileResolved);
         Assert.Equal("U2", u2.DisplayName);
     }
+
+    [Fact]
+    public async Task ProfileResolved_True_WhenNameIsSetAndGroupHasPicture()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.Groups.Add(new Group
+            {
+                GroupId = "G1",
+                GroupName = "測試群組",
+                PictureUrl = "https://example.com/pic.jpg",
+                Picture = new GroupPicture { GroupId = "G1", Content = [1, 2, 3] },
+                UpdatedAt = now
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "hi",
+                EventTimestamp = now, ReceivedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var groups = await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups");
+        var g = Assert.Single(groups!);
+        Assert.True(g.ProfileResolved);
+        Assert.Equal("測試群組", g.DisplayName);
+        Assert.Equal("api/groups/G1/avatar", g.PictureUrl);
+
+        var single = await _fixture.Client.GetFromJsonAsync<GroupDto>("/api/groups/G1");
+        Assert.NotNull(single);
+        Assert.True(single!.ProfileResolved);
+    }
+
+    [Fact]
+    public async Task ProfileResolved_True_WhenNameIsSetAndPictureUrlIsEmpty()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.Groups.Add(new Group
+            {
+                GroupId = "G1",
+                GroupName = "無相片群組",
+                PictureUrl = null,
+                UpdatedAt = now
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "hi",
+                EventTimestamp = now, ReceivedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var groups = await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups");
+        var g = Assert.Single(groups!);
+        Assert.True(g.ProfileResolved);
+        Assert.Equal("無相片群組", g.DisplayName);
+        Assert.Null(g.PictureUrl);
+
+        var single = await _fixture.Client.GetFromJsonAsync<GroupDto>("/api/groups/G1");
+        Assert.NotNull(single);
+        Assert.True(single!.ProfileResolved);
+    }
+
+    [Fact]
+    public async Task ProfileResolved_True_WhenPictureFetchedUrlMatchesPictureUrlWithoutPicture()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.Groups.Add(new Group
+            {
+                GroupId = "G1",
+                GroupName = "已試抓群組",
+                PictureUrl = "https://example.com/failed_pic.jpg",
+                PictureFetchedUrl = "https://example.com/failed_pic.jpg",
+                UpdatedAt = now
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "hi",
+                EventTimestamp = now, ReceivedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var groups = await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups");
+        var g = Assert.Single(groups!);
+        Assert.True(g.ProfileResolved);
+        Assert.Null(g.PictureUrl);
+
+        var single = await _fixture.Client.GetFromJsonAsync<GroupDto>("/api/groups/G1");
+        Assert.NotNull(single);
+        Assert.True(single!.ProfileResolved);
+    }
+
+    [Fact]
+    public async Task ProfileResolved_False_WhenGroupNameIsNull()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.Groups.Add(new Group
+            {
+                GroupId = "G1",
+                GroupName = null,
+                PictureUrl = null,
+                UpdatedAt = now
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "hi",
+                EventTimestamp = now, ReceivedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var groups = await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups");
+        var g = Assert.Single(groups!);
+        Assert.False(g.ProfileResolved);
+        Assert.Equal("G1", g.DisplayName);
+
+        var single = await _fixture.Client.GetFromJsonAsync<GroupDto>("/api/groups/G1");
+        Assert.NotNull(single);
+        Assert.False(single!.ProfileResolved);
+        Assert.Equal("G1", single.DisplayName);
+    }
+
+    [Fact]
+    public async Task ProfileResolved_False_WhenPictureUrlNotFetchedAndNoPicture()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.Groups.Add(new Group
+            {
+                GroupId = "G1",
+                GroupName = "待抓圖群組",
+                PictureUrl = "https://example.com/new.jpg",
+                PictureFetchedUrl = "https://example.com/old.jpg",
+                UpdatedAt = now
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "hi",
+                EventTimestamp = now, ReceivedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var groups = await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups");
+        var g = Assert.Single(groups!);
+        Assert.False(g.ProfileResolved);
+
+        var single = await _fixture.Client.GetFromJsonAsync<GroupDto>("/api/groups/G1");
+        Assert.NotNull(single);
+        Assert.False(single!.ProfileResolved);
+    }
+
+    [Fact]
+    public async Task GetGroup_ExistingGroup_ReturnsOkAndFieldsMatchList()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.Groups.Add(new Group
+            {
+                GroupId = "G1",
+                GroupName = "一致性群組",
+                PictureUrl = "https://example.com/pic.jpg",
+                Picture = new GroupPicture { GroupId = "G1", Content = [1, 2, 3] },
+                MemberCount = 25,
+                UpdatedAt = now
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "hi",
+                EventTimestamp = now, ReceivedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var groups = await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups");
+        var listGroup = Assert.Single(groups!);
+
+        var singleResponse = await _fixture.Client.GetAsync("/api/groups/G1");
+        Assert.Equal(System.Net.HttpStatusCode.OK, singleResponse.StatusCode);
+        var singleGroup = await singleResponse.Content.ReadFromJsonAsync<GroupDto>();
+        Assert.NotNull(singleGroup);
+
+        Assert.Equal(listGroup.DisplayName, singleGroup!.DisplayName);
+        Assert.Equal(listGroup.PictureUrl, singleGroup.PictureUrl);
+        Assert.Equal(listGroup.ProfileResolved, singleGroup.ProfileResolved);
+        Assert.Equal(listGroup.MemberCount, singleGroup.MemberCount);
+    }
+
+    [Fact]
+    public async Task GetGroup_NonExistentGroup_ReturnsNotFound()
+    {
+        var response = await _fixture.Client.GetAsync("/api/groups/NON_EXISTENT");
+        Assert.Equal(System.Net.HttpStatusCode.NotFound, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task GetGroup_GroupWithoutMessages_ReturnsOkWithZeroUnreadAndNullPreview()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.Groups.Add(new Group
+            {
+                GroupId = "G_EMPTY",
+                GroupName = "無訊息群組",
+                PictureUrl = null,
+                MemberCount = 5,
+                LastMessageId = null,
+                LastMessageAt = null,
+                UpdatedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var response = await _fixture.Client.GetAsync("/api/groups/G_EMPTY");
+        Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+
+        var group = await response.Content.ReadFromJsonAsync<GroupDto>();
+        Assert.NotNull(group);
+        Assert.Equal("G_EMPTY", group!.GroupId);
+        Assert.Equal("無訊息群組", group.DisplayName);
+        Assert.Equal(0, group.UnreadCount);
+        Assert.Null(group.LastMessagePreview);
+        Assert.Equal(0, group.LastMessageId);
+        Assert.Null(group.LastMessageAt);
+        Assert.Equal(5, group.MemberCount);
+        Assert.True(group.ProfileResolved);
+    }
+
+    /// <summary>單筆端點的成員數回退規則必須跟清單那支一致：前端拿這支的回應就地更新側欄
+    /// 那一列，兩支算法不同的話成員數會在輪詢之間來回跳動。</summary>
+    [Fact]
+    public async Task GetGroup_WhenMemberCountIsNull_FallsBackToCachedGroupMembersCount()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.Groups.Add(new Group
+            {
+                GroupId = "G1",
+                GroupName = "工作群組A",
+                MemberCount = null,
+                UpdatedAt = now
+            });
+            dbContext.GroupMembers.Add(new GroupMember
+            {
+                GroupId = "G1",
+                UserId = "U1",
+                DisplayName = "User 1",
+                UpdatedAt = now
+            });
+            dbContext.GroupMembers.Add(new GroupMember
+            {
+                GroupId = "G1",
+                UserId = "U2",
+                DisplayName = "User 2",
+                UpdatedAt = now
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "hi",
+                EventTimestamp = now, ReceivedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var listGroup = Assert.Single(
+            (await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups"))!);
+        var singleGroup = await _fixture.Client.GetFromJsonAsync<GroupDto>("/api/groups/G1");
+
+        Assert.Equal(2, singleGroup!.MemberCount);
+        Assert.Equal(listGroup.MemberCount, singleGroup.MemberCount);
+    }
+
+    [Fact]
+    public async Task GetGroups_NoHideRules_UnreadCountAndPreviewMatchBaseline()
+    {
+        // 沒有隱藏規則時，未讀數與現行行為完全一致（回歸保護）
+        var now = DateTimeOffset.UtcNow;
+        var first = new GroupMessage
+        {
+            WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "msg1",
+            EventTimestamp = now.AddMinutes(-2), ReceivedAt = now.AddMinutes(-2)
+        };
+        var second = new GroupMessage
+        {
+            WebhookEventId = "e2", LineMessageId = "m2", GroupId = "G1", MessageType = "text", Text = "msg2",
+            EventTimestamp = now.AddMinutes(-1), ReceivedAt = now.AddMinutes(-1)
+        };
+        var third = new GroupMessage
+        {
+            WebhookEventId = "e3", LineMessageId = "m3", GroupId = "G1", MessageType = "text", Text = "msg3",
+            EventTimestamp = now, ReceivedAt = now
+        };
+
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.GroupMessages.AddRange(first, second, third);
+            await Task.CompletedTask;
+        });
+
+        var response = await _fixture.Client.PostAsJsonAsync("/api/groups/list", new { read = new Dictionary<string, long> { ["G1"] = first.Id } });
+        response.EnsureSuccessStatusCode();
+        var groups = await response.Content.ReadFromJsonAsync<List<GroupDto>>();
+
+        var group = Assert.Single(groups!);
+        Assert.Equal(2, group.UnreadCount);
+        Assert.Equal("msg3", group.LastMessagePreview);
+        Assert.Equal(third.Id, group.LastMessageId);
+    }
+
+    [Fact]
+    public async Task GetGroups_HideKeywordRule_MatchesAreExcludedFromUnreadCount()
+    {
+        // 隱藏關鍵字命中的訊息不計入未讀數
+        var now = DateTimeOffset.UtcNow;
+        var first = new GroupMessage
+        {
+            WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "first",
+            EventTimestamp = now.AddMinutes(-3), ReceivedAt = now.AddMinutes(-3)
+        };
+
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "機密",
+                ApplyToAllGroups = true
+            });
+            dbContext.GroupMessages.Add(first);
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e2", LineMessageId = "m2", GroupId = "G1", MessageType = "text", Text = "正常訊息A",
+                EventTimestamp = now.AddMinutes(-2), ReceivedAt = now.AddMinutes(-2)
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e3", LineMessageId = "m3", GroupId = "G1", MessageType = "text", Text = "含機密內容不應計入",
+                EventTimestamp = now.AddMinutes(-1), ReceivedAt = now.AddMinutes(-1)
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e4", LineMessageId = "m4", GroupId = "G1", MessageType = "text", Text = "正常訊息B",
+                EventTimestamp = now, ReceivedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var response = await _fixture.Client.PostAsJsonAsync("/api/groups/list", new { read = new Dictionary<string, long> { ["G1"] = first.Id } });
+        response.EnsureSuccessStatusCode();
+        var groups = await response.Content.ReadFromJsonAsync<List<GroupDto>>();
+
+        var group = Assert.Single(groups!);
+        Assert.Equal(2, group.UnreadCount); // 正常訊息A 與 正常訊息B，隱藏的機密不計入
+    }
+
+    [Fact]
+    public async Task GetGroups_HideUserRule_MatchesAreExcludedFromUnreadCount()
+    {
+        // 隱藏人員的訊息不計入未讀數
+        var now = DateTimeOffset.UtcNow;
+        var first = new GroupMessage
+        {
+            WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", UserId = "U_NORMAL", MessageType = "text", Text = "first",
+            EventTimestamp = now.AddMinutes(-3), ReceivedAt = now.AddMinutes(-3)
+        };
+
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideUser,
+                UserId = "U_BLOCKED",
+                ApplyToAllGroups = true
+            });
+            dbContext.GroupMessages.Add(first);
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e2", LineMessageId = "m2", GroupId = "G1", UserId = "U_NORMAL", MessageType = "text", Text = "正常訊息A",
+                EventTimestamp = now.AddMinutes(-2), ReceivedAt = now.AddMinutes(-2)
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e3", LineMessageId = "m3", GroupId = "G1", UserId = "U_BLOCKED", MessageType = "text", Text = "被隱藏人員訊息",
+                EventTimestamp = now.AddMinutes(-1), ReceivedAt = now.AddMinutes(-1)
+            });
+            dbContext.GroupMessages.Add(new GroupMessage
+            {
+                WebhookEventId = "e4", LineMessageId = "m4", GroupId = "G1", UserId = "U_NORMAL", MessageType = "text", Text = "正常訊息B",
+                EventTimestamp = now, ReceivedAt = now
+            });
+            await Task.CompletedTask;
+        });
+
+        var response = await _fixture.Client.PostAsJsonAsync("/api/groups/list", new { read = new Dictionary<string, long> { ["G1"] = first.Id } });
+        response.EnsureSuccessStatusCode();
+        var groups = await response.Content.ReadFromJsonAsync<List<GroupDto>>();
+
+        var group = Assert.Single(groups!);
+        Assert.Equal(2, group.UnreadCount); // 僅 U_NORMAL 的 2 則計入
+    }
+
+    [Fact]
+    public async Task GetGroups_UnreadCount_WithHideRules_StillCappedAt100()
+    {
+        // 未讀上限 100 在有隱藏規則時仍然成立
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "不相干關鍵字",
+                ApplyToAllGroups = true
+            });
+            for (var i = 0; i < 105; i++)
+            {
+                dbContext.GroupMessages.Add(new GroupMessage
+                {
+                    WebhookEventId = $"e{i}", LineMessageId = $"m{i}", GroupId = "G1", MessageType = "text", Text = "正常訊息",
+                    EventTimestamp = now.AddSeconds(i), ReceivedAt = now.AddSeconds(i)
+                });
+            }
+            await Task.CompletedTask;
+        });
+
+        var response = await _fixture.Client.PostAsJsonAsync("/api/groups/list", new { read = new Dictionary<string, long> { ["G1"] = 0 } });
+        response.EnsureSuccessStatusCode();
+        var groups = await response.Content.ReadFromJsonAsync<List<GroupDto>>();
+
+        Assert.Equal(100, Assert.Single(groups!).UnreadCount);
+    }
+
+    [Fact]
+    public async Task GetGroups_LastMessageHidden_PreviewFallsBackToPreviousVisibleMessage()
+    {
+        // 最後一則被隱藏時，預覽退回前一則可見的
+        var now = DateTimeOffset.UtcNow;
+        var first = new GroupMessage
+        {
+            WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "第一則可見訊息",
+            EventTimestamp = now.AddMinutes(-2), ReceivedAt = now.AddMinutes(-2)
+        };
+        var second = new GroupMessage
+        {
+            WebhookEventId = "e2", LineMessageId = "m2", GroupId = "G1", MessageType = "text", Text = "前一則可見訊息",
+            EventTimestamp = now.AddMinutes(-1), ReceivedAt = now.AddMinutes(-1)
+        };
+        var thirdHidden = new GroupMessage
+        {
+            WebhookEventId = "e3", LineMessageId = "m3", GroupId = "G1", MessageType = "text", Text = "這是機密最後一則",
+            EventTimestamp = now, ReceivedAt = now
+        };
+
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "機密",
+                ApplyToAllGroups = true
+            });
+            dbContext.GroupMessages.AddRange(first, second, thirdHidden);
+            await Task.CompletedTask;
+        });
+
+        var groups = await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups");
+
+        var group = Assert.Single(groups!);
+        Assert.Equal("前一則可見訊息", group.LastMessagePreview);
+        Assert.Equal(thirdHidden.Id, group.LastMessageId);
+        Assert.Equal(thirdHidden.EventTimestamp, group.LastMessageAt!.Value, TimeSpan.FromMilliseconds(1));
+    }
+
+    [Fact]
+    public async Task GetGroups_AllMessagesHidden_PreviewIsEmptyString_GroupStillListedAndSortUnchanged()
+    {
+        // 該群組全部訊息都被隱藏時，預覽為空字串、群組仍然列出、LastMessageAt 與排序不變
+        var now = DateTimeOffset.UtcNow;
+        var g1OlderHidden = new GroupMessage
+        {
+            WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "機密訊息1",
+            EventTimestamp = now.AddMinutes(5), ReceivedAt = now.AddMinutes(5)
+        };
+        var g1NewerHidden = new GroupMessage
+        {
+            WebhookEventId = "e2", LineMessageId = "m2", GroupId = "G1", MessageType = "text", Text = "機密訊息2",
+            EventTimestamp = now.AddMinutes(10), ReceivedAt = now.AddMinutes(10)
+        };
+        var g2Normal = new GroupMessage
+        {
+            WebhookEventId = "e3", LineMessageId = "m3", GroupId = "G2", MessageType = "text", Text = "G2正常訊息",
+            EventTimestamp = now, ReceivedAt = now
+        };
+
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "機密",
+                ApplyToAllGroups = true
+            });
+            dbContext.GroupMessages.AddRange(g1OlderHidden, g1NewerHidden, g2Normal);
+            await Task.CompletedTask;
+        });
+
+        var groups = await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups");
+
+        Assert.NotNull(groups);
+        Assert.Equal(2, groups!.Count);
+
+        // G1 的最後訊息時間 (now + 10m) 較 G2 (now) 新，排序應仍在最前面
+        Assert.Equal(["G1", "G2"], groups.Select(g => g.GroupId));
+
+        var g1 = groups[0];
+        Assert.Equal("G1", g1.GroupId);
+        Assert.Equal(string.Empty, g1.LastMessagePreview);
+        Assert.Equal(g1NewerHidden.Id, g1.LastMessageId);
+        Assert.Equal(g1NewerHidden.EventTimestamp, g1.LastMessageAt!.Value, TimeSpan.FromMilliseconds(1));
+
+        var g2 = groups[1];
+        Assert.Equal("G2", g2.GroupId);
+        Assert.Equal("G2正常訊息", g2.LastMessagePreview);
+    }
+
+    [Fact]
+    public async Task GetGroups_ScopedHideRule_DoesNotAffectOtherGroupsUnreadAndPreview()
+    {
+        // 單一群組範圍的隱藏規則不影響其他群組的未讀與預覽
+        var now = DateTimeOffset.UtcNow;
+        var g1First = new GroupMessage
+        {
+            WebhookEventId = "e1", LineMessageId = "m1", GroupId = "G1", MessageType = "text", Text = "G1-first",
+            EventTimestamp = now.AddMinutes(-2), ReceivedAt = now.AddMinutes(-2)
+        };
+        var g1Second = new GroupMessage
+        {
+            WebhookEventId = "e2", LineMessageId = "m2", GroupId = "G1", MessageType = "text", Text = "G1-機密訊息",
+            EventTimestamp = now.AddMinutes(-1), ReceivedAt = now.AddMinutes(-1)
+        };
+        var g2First = new GroupMessage
+        {
+            WebhookEventId = "e3", LineMessageId = "m3", GroupId = "G2", MessageType = "text", Text = "G2-first",
+            EventTimestamp = now.AddMinutes(-2), ReceivedAt = now.AddMinutes(-2)
+        };
+        var g2Second = new GroupMessage
+        {
+            WebhookEventId = "e4", LineMessageId = "m4", GroupId = "G2", MessageType = "text", Text = "G2-機密訊息",
+            EventTimestamp = now, ReceivedAt = now
+        };
+
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            var scopedRule = new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "機密",
+                ApplyToAllGroups = false
+            };
+            scopedRule.Groups.Add(new ViewerRuleGroup { GroupId = "G1" });
+            dbContext.ViewerRules.Add(scopedRule);
+
+            dbContext.GroupMessages.AddRange(g1First, g1Second, g2First, g2Second);
+            await Task.CompletedTask;
+        });
+
+        var response = await _fixture.Client.PostAsJsonAsync("/api/groups/list", new
+        {
+            read = new Dictionary<string, long>
+            {
+                ["G1"] = g1First.Id,
+                ["G2"] = g2First.Id
+            }
+        });
+        response.EnsureSuccessStatusCode();
+        var groups = await response.Content.ReadFromJsonAsync<List<GroupDto>>();
+
+        Assert.NotNull(groups);
+        var g1 = Assert.Single(groups!, g => g.GroupId == "G1");
+        var g2 = Assert.Single(groups!, g => g.GroupId == "G2");
+
+        // G1 命中範圍隱藏規則：未讀數排除機密訊息 (0)，預覽退回 G1-first
+        Assert.Equal(0, g1.UnreadCount);
+        Assert.Equal("G1-first", g1.LastMessagePreview);
+
+        // G2 不在規則範圍：未讀數正常計算機密訊息 (1)，預覽維持 G2-機密訊息
+        Assert.Equal(1, g2.UnreadCount);
+        Assert.Equal("G2-機密訊息", g2.LastMessagePreview);
+    }
 }

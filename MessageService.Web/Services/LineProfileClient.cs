@@ -50,7 +50,7 @@ public class LineProfileClient : ILineProfileClient
             pictureUrl);
     }
 
-    public async Task<GroupSummary?> GetGroupSummaryAsync(string groupId, string? knownPictureUrl, bool hasPicture, CancellationToken cancellationToken)
+    public async Task<GroupSummary?> GetGroupSummaryAsync(string groupId, CancellationToken cancellationToken)
     {
         using var response = await _httpClient.GetAsync($"v2/bot/group/{groupId}/summary", cancellationToken);
         if (response.StatusCode == HttpStatusCode.NotFound)
@@ -64,18 +64,11 @@ public class LineProfileClient : ILineProfileClient
         var root = document.RootElement;
 
         var pictureUrl = root.TryGetProperty("pictureUrl", out var picture) ? picture.GetString() : null;
-        var pictureFetch = await DownloadPictureAsync(pictureUrl, knownPictureUrl, hasPicture, cancellationToken);
-        var memberCount = await GetGroupMemberCountAsync(groupId, cancellationToken);
 
         return new GroupSummary(
             root.GetProperty("groupId").GetString() ?? groupId,
             root.TryGetProperty("groupName", out var name) ? name.GetString() : null,
-            pictureUrl,
-            pictureFetch.Bytes,
-            pictureFetch.ContentType,
-            pictureFetch.TransientFailure,
-            pictureFetch.PermanentlyUnavailable,
-            memberCount);
+            pictureUrl);
     }
 
     /// <summary>
@@ -115,7 +108,7 @@ public class LineProfileClient : ILineProfileClient
         }
     }
 
-    public async Task<MemberProfile?> GetGroupMemberProfileAsync(string groupId, string userId, string? knownPictureUrl, bool hasPicture, CancellationToken cancellationToken)
+    public async Task<MemberProfile?> GetGroupMemberProfileAsync(string groupId, string userId, CancellationToken cancellationToken)
     {
         using var response = await _httpClient.GetAsync($"v2/bot/group/{groupId}/member/{userId}", cancellationToken);
         if (response.StatusCode == HttpStatusCode.NotFound)
@@ -129,34 +122,18 @@ public class LineProfileClient : ILineProfileClient
         var root = document.RootElement;
 
         var pictureUrl = root.TryGetProperty("pictureUrl", out var picture) ? picture.GetString() : null;
-        var pictureFetch = await DownloadPictureAsync(pictureUrl, knownPictureUrl, hasPicture, cancellationToken);
 
         return new MemberProfile(
             root.GetProperty("userId").GetString() ?? userId,
             root.TryGetProperty("displayName", out var name) ? name.GetString() : null,
-            pictureUrl,
-            pictureFetch.Bytes,
-            pictureFetch.ContentType,
-            pictureFetch.TransientFailure,
-            pictureFetch.PermanentlyUnavailable);
-    }
-    
-    /// <summary>頭貼下載結果。暫時性與永久性失敗要分開：staleness 把「有網址卻沒有圖」
-    /// 判定為過期，永久性失敗若也走重試路徑，同一張拿不到的圖會被無限期地每 10 分鐘重抓一次。</summary>
-    private readonly record struct PictureFetch(
-        byte[]? Bytes, string? ContentType, bool TransientFailure, bool PermanentlyUnavailable)
-    {
-        public static readonly PictureFetch NotAttempted = new(null, null, false, false);
-        public static PictureFetch Downloaded(byte[] bytes, string? contentType) => new(bytes, contentType, false, false);
-        public static readonly PictureFetch Transient = new(null, null, true, false);
-        public static readonly PictureFetch Permanent = new(null, null, false, true);
+            pictureUrl);
     }
 
-    private async Task<PictureFetch> DownloadPictureAsync(string? pictureUrl, string? knownPictureUrl, bool hasPicture, CancellationToken cancellationToken)
+    public async Task<ProfilePictureFetch> DownloadPictureAsync(string? pictureUrl, string? knownPictureUrl, bool hasPicture, CancellationToken cancellationToken)
     {
         if (pictureUrl == null || (pictureUrl == knownPictureUrl && hasPicture))
         {
-            return PictureFetch.NotAttempted;
+            return ProfilePictureFetch.NotAttempted;
         }
 
         string? requestUrl = null;
@@ -185,17 +162,17 @@ public class LineProfileClient : ILineProfileClient
             {
                 // 超過上限是永久性的：回報成暫時失敗會讓同一張過大的圖被無限期重抓
                 _logger.LogWarning("Profile picture for {PictureUrl} is too large ({Size} bytes), skipping download", pictureUrl, contentLength);
-                return PictureFetch.Permanent;
+                return ProfilePictureFetch.Permanent;
             }
             
             var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
             if (bytes.Length > MaxImageSize)
             {
                 _logger.LogWarning("Profile picture for {PictureUrl} is too large ({Size} bytes) after reading, skipping", pictureUrl, bytes.Length);
-                return PictureFetch.Permanent;
+                return ProfilePictureFetch.Permanent;
             }
             
-            return PictureFetch.Downloaded(bytes, response.Content.Headers.ContentType?.MediaType);
+            return ProfilePictureFetch.Downloaded(bytes, response.Content.Headers.ContentType?.MediaType);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -212,7 +189,7 @@ public class LineProfileClient : ILineProfileClient
             // 404／410 代表這個網址本身沒東西，重試多少次都一樣；
             // 緩衝溢位代表圖片超過上限，亦為永久失敗，避免無限重抓。
             var permanent = IsPermanentPictureDownloadFailure(ex);
-            return permanent ? PictureFetch.Permanent : PictureFetch.Transient;
+            return permanent ? ProfilePictureFetch.Permanent : ProfilePictureFetch.Transient;
         }
     }
 
