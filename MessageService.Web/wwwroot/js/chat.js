@@ -2195,8 +2195,10 @@
             if (page.truncated) {
                 els.messageList.insertBefore(createTruncatedNotice(), els.messageList.firstChild);
             }
+            // oldestId 同樣取回應的游標（未過濾集合的最小 Id），與其他路徑一致；
+            // windowNewestId 只能取畫面上最後一則——aroundId 屬歷史檢視，回應刻意不帶 latestId
+            state.oldestId = page.oldestId ?? state.oldestId;
             if (page.messages.length > 0) {
-                state.oldestId = page.messages[0].id;
                 state.windowNewestId = page.messages[page.messages.length - 1].id;
             }
             state.hasMoreOlder = page.hasMore;
@@ -2490,10 +2492,17 @@
             if (token !== state.requestToken) {
                 return;
             }
+            // 游標推進與「畫面上有沒有接到訊息」分開：這一批可能整批被隱藏規則濾光，
+            // 但資料庫確實往前走了，游標要跟著走（見後端的游標契約）
+            const advancedTo = page.latestId ?? null;
             if (page.messages.length > 0) {
                 appendMessages(page.messages, false);
-                state.windowNewestId = page.messages[page.messages.length - 1].id;
-            } else {
+            }
+            if (advancedTo != null) {
+                state.windowNewestId = advancedTo;
+            }
+            if (page.messages.length === 0 && advancedTo == null) {
+                // 真的沒有更新的訊息了（不是被隱藏濾光——那種情況 latestId 會有值）。
                 // lastMessageId 漂移（指向已被保留期清除的訊息）時 afterId 會永遠回 0 筆、
                 // maybeExitHistoricalView 的條件永遠不成立，沒有這個 latch 的話使用者停在底部時
                 // 每個捲動 tick 都會打一次空請求。
@@ -2512,7 +2521,8 @@
         }
     }
 
-    // afterId 的回應不帶 latestId，判斷「是否追上最新」只能靠側欄資料（每 10 秒更新一次）。
+    // 判斷「是否追上最新」靠側欄資料（每 10 秒更新一次）——afterId 的回應雖然帶 latestId，
+    // 但那是「這次撈到哪」，不是「全群組的最後一則是哪」，兩者在被隱藏濾光時會不同。
     // 追上之後要把即時輪詢的基準交棒給 windowNewestId，否則 pollNewer 會從舊的 newestId
     // 重新抓一次，畫面會出現重複訊息
     function maybeExitHistoricalView() {
