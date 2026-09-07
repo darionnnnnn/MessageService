@@ -130,6 +130,28 @@
     </div>
 </div>
 
+@* 隱藏人員的確認：被隱藏的人訊息會從畫面上消失，右鍵選單也就跟著消失，
+   解除只能到設定頁的「訊息隱藏」分頁，所以加入前先確認一次 *@
+<div class="modal fade" id="hide-user-confirm-modal" tabindex="-1" aria-hidden="true" aria-labelledby="hide-user-confirm-title">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="hide-user-confirm-title">隱藏此人</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="關閉" id="hide-user-confirm-close-btn"></button>
+            </div>
+            <div class="modal-body">
+                <p id="hide-user-confirm-p1" class="mb-2"></p>
+                <p class="mb-2 text-danger">這個人的訊息會完全不顯示，側欄未讀與搜尋也不會出現。</p>
+                <p class="mb-0 text-secondary">規則全站生效，所有瀏覽器都會套用。之後要解除，請到設定的「訊息隱藏」分頁。</p>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal" id="hide-user-cancel-btn">取消</button>
+                <button type="button" class="btn btn-danger" id="hide-user-confirm-btn">確定隱藏</button>
+            </div>
+        </div>
+    </div>
+</div>
+
 <div id="toast-container" class="toast-container position-fixed bottom-0 end-0 p-3"></div>
 
 @await Html.PartialAsync("_SettingsModal")

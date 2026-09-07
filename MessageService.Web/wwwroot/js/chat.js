@@ -84,6 +84,7 @@
         sidebarWidth: 320,
         fullscreen: false,
         pendingDeleteModalHide: false,
+        pendingHideUserModalHide: false,
         // 進入全螢幕前手機版是否已在對話面板，離開時據此還原 mobile-chat-open
         hadMobileChatOpenBeforeFullscreen: false,
         pendingContentIds: new Set(),
@@ -503,7 +504,107 @@
             }
         }
 
+        // 隱藏此人只提供「全部群組」一種範圍：被隱藏的人訊息會從畫面消失，右鍵選單也跟著消失，
+        // 逐群組隱藏會讓「我到底在哪些群組隱藏過誰」變得無從得知。要細緻控制請到設定頁
+        const hideRules = state.rules.filter(r =>
+            r.kind === 'HideUser' && r.userId === message.userId && r.applyToAllGroups);
+        if (hideRules.length > 0) {
+            items.push({
+                label: '取消隱藏此人',
+                danger: false,
+                onSelect: () => removeHideUserRules(hideRules)
+            });
+        } else {
+            items.push({
+                label: '隱藏此人（全部群組）',
+                danger: true,
+                onSelect: () => openHideUserModal(message)
+            });
+        }
+
         showContextMenu(anchorEvent, items);
+    }
+
+    function openHideUserModal(message) {
+        els.hideUserModalP1.textContent = `即將隱藏「${message.displayName}」在所有群組的訊息。`;
+        els.hideUserConfirmBtn.disabled = false;
+        els.hideUserCancelBtn.disabled = false;
+        els.hideUserCloseBtn.disabled = false;
+        els.hideUserConfirmBtn.onclick = () => executeHideUser(message.userId);
+
+        state.pendingHideUserModalHide = false;
+        bootstrap.Modal.getOrCreateInstance(els.hideUserModal, {
+            backdrop: 'static',
+            keyboard: false
+        }).show();
+    }
+
+    function hideHideUserModal() {
+        const instance = bootstrap.Modal.getInstance(els.hideUserModal);
+        if (!instance) {
+            return;
+        }
+        state.pendingHideUserModalHide = true;
+        instance.hide();
+    }
+
+    async function executeHideUser(userId) {
+        els.hideUserConfirmBtn.disabled = true;
+        els.hideUserConfirmBtn.textContent = '處理中…';
+        els.hideUserCancelBtn.disabled = true;
+        els.hideUserCloseBtn.disabled = true;
+
+        try {
+            const response = await fetch('api/settings/rules', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    kind: 'HideUser',
+                    userId,
+                    applyToAllGroups: true,
+                    groupIds: []
+                })
+            });
+            if (!response.ok) {
+                showToast('操作失敗，請稍後再試', true);
+                return;
+            }
+            // 隱藏會改變後端回傳的內容（未讀、預覽、搜尋都跟著變），整個視窗重載最單純
+            await loadRules();
+            hideHideUserModal();
+            showToast('已隱藏此人的訊息');
+            if (state.groupId) {
+                selectGroup(state.groupId);
+            }
+            pollGroups();
+        } catch {
+            showToast('操作失敗，請稍後再試', true);
+        } finally {
+            els.hideUserConfirmBtn.textContent = '確定隱藏';
+        }
+    }
+
+    async function removeHideUserRules(rules) {
+        let allRemoved = true;
+        for (const rule of rules) {
+            try {
+                const response = await fetch(`api/settings/rules/${encodeURIComponent(rule.id)}`, {
+                    method: 'DELETE'
+                });
+                if (!response.ok && response.status !== 404) {
+                    allRemoved = false;
+                }
+            } catch {
+                allRemoved = false;
+            }
+        }
+
+        await loadRules();
+        showToast(allRemoved ? '已取消隱藏' : '部分規則移除失敗，請稍後再試', !allRemoved);
+        if (state.groupId) {
+            selectGroup(state.groupId);
+        }
+        pollGroups();
     }
 
     async function addHighlightUser(userId, groupId) {
@@ -2142,9 +2243,10 @@
         if (page.truncated) {
             els.messageList.insertBefore(createTruncatedNotice(), els.messageList.firstChild);
         }
-        if (page.messages.length > 0) {
-            state.oldestId = page.messages[0].id;
-        }
+        // 游標一律取回應的 oldestId／latestId，不要用「畫面上第一則／最後一則」的 id：
+        // 隱藏規則把整批濾光時畫面上一則都沒有，拿不到 id 就推不動游標，
+        // 「載入更早」會永遠沒反應、輪詢會每三秒重撈同一批（見後端的游標契約）
+        state.oldestId = page.oldestId ?? state.oldestId;
         state.newestId = page.latestId ?? state.newestId;
         // 開著的群組視為已讀（LINE 慣例），把已讀基準推進到目前視窗最後一則
         markGroupRead(state.groupId, state.newestId);
@@ -2201,8 +2303,10 @@
                     // 丟掉的是更久遠的那批訊息，hasMore 仍為 true，下一次按「載入更早」就會接回來，
                     // 中間並無缺口，不需要（也不應該）在此處提示，避免誤導使用者以為對話有缺漏。
                     prependMessages(page.messages);
-                    state.oldestId = page.messages[0].id;
                 }
+                // 游標推進與「畫面上有沒有接到訊息」分開：這一批可能整批被隱藏規則濾光，
+                // 但資料庫確實往前走了，游標要跟著走，否則按鈕按下去永遠停在原地
+                state.oldestId = page.oldestId ?? state.oldestId;
                 state.hasMoreOlder = page.hasMore;
             }
             setConnectionOk(true);
@@ -2283,10 +2387,11 @@
                 if (token !== state.requestToken) {
                     return;
                 }
+                // 這一輪可能撈到訊息但全被隱藏濾掉，游標仍要前進（理由同上）
+                state.newestId = page.latestId ?? state.newestId;
                 if (page.messages.length > 0) {
                     const wasFollowing = state.following;
                     appendMessages(page.messages, true);
-                    state.newestId = page.messages[page.messages.length - 1].id;
                     // 新訊息接進目前開著的群組，同步推進已讀基準（側欄不會對正在看的群組跳未讀）
                     markGroupRead(state.groupId, state.newestId);
                     if (wasFollowing) {
@@ -2851,6 +2956,22 @@
         });
         els.groupDeleteModal.addEventListener('hidden.bs.modal', () => {
             state.pendingDeleteModalHide = false;
+        });
+
+        els.hideUserModal = $('hide-user-confirm-modal');
+        els.hideUserModalP1 = $('hide-user-confirm-p1');
+        els.hideUserCancelBtn = $('hide-user-cancel-btn');
+        els.hideUserConfirmBtn = $('hide-user-confirm-btn');
+        els.hideUserCloseBtn = $('hide-user-confirm-close-btn');
+        // 同一個「待補關」樣板：淡入中被忽略的 hide() 在轉場結束後補做
+        els.hideUserModal.addEventListener('shown.bs.modal', () => {
+            if (state.pendingHideUserModalHide) {
+                state.pendingHideUserModalHide = false;
+                bootstrap.Modal.getInstance(els.hideUserModal)?.hide();
+            }
+        });
+        els.hideUserModal.addEventListener('hidden.bs.modal', () => {
+            state.pendingHideUserModalHide = false;
         });
 
         initFontSizeToggle();
