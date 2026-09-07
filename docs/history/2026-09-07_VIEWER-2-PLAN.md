@@ -446,6 +446,20 @@ V1～V3。風險最高處是串流游標與 prepend 接縫，且無測試護欄�
 
 `dotnet test` **1496 綠**（體檢前 1488，淨增 8：#1 五條、#2 三條）；Node **27 綠**。
 
+## 終檢輪
+
+併回 dev（merge commit `4aab4c0`）後對體檢修正 commit `d8e383c` 再掃一次：
+
+- 規劃比對：作業 D／E／A／B／C 21 段的「改動」逐條在 diff 中有對應；「明確不做」清單無混入；
+  體檢新增的 `GroupMessageQueryExtensions` 與 `HasUsableScope` 屬計畫外，均為修正體檢缺陷、已記在體檢輪。
+- 體檢 commit 本身：`HasUsableScope` 在 POST 位於人員規則冪等查找之後、建列之前，空範圍請求不會誤命中既有規則；
+  `ExcludeHiddenUsers` 10 處替換前後語意等價（`UserId == null` 的系統訊息仍保留）；`affectedRuleIds` 為空時跳過第二段刪除，
+  與原本無規則時的行為一致。
+- 文件：現行文件敘事字眼掃描，剩餘命中皆為現在式指令語（「改成 `true`」「互補而非取代」），非歷程敘事。
+- 全量測試：`dotnet test` 1496 綠、Node 27 綠。
+
+終檢無新發現。
+
 ## 體檢交接
 
 - **實作模型**：Claude Opus 5（全部 29 個實作 commit 的 Co-Authored-By 可查）。
