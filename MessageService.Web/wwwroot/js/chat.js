@@ -110,7 +110,8 @@
         // 跟 requestToken 分開算——切群組不該讓正在飛的搜尋請求作廢，反之亦然
         searchRequestToken: 0,
         initialEmpty: false,
-        highlightRules: { keywords: [], users: [] },
+        // 全站規則（資料庫）與本機規則（localStorage）合併後的生效集合，形狀見 rules.js
+        rules: [],
         // 高亮重掃時要對回訊息資料，但只需要這兩個欄位——存整包訊息物件會讓長時間停在
         // 同一個群組的工作階段一直長大（輪詢每 3 秒往裡面塞）
         messagesCache: new Map(),
@@ -404,69 +405,31 @@
 
     // === 訊息高亮規則與選單 ===
 
-    async function loadHighlightRules() {
+    // 規則的判定邏輯集中在 rules.js（同一份也給 Node 測試用），這裡只負責載入與接線
+    const rulesApi = window.messageServiceRules;
+
+    // 生效規則＝全站規則（資料庫）與本機規則（localStorage）的聯集。
+    // 全站載入失敗時本機規則仍要生效——那些是使用者在這台機器上設的，
+    // 沒有理由因為伺服器暫時有問題就一起失效
+    async function loadRules() {
+        const localRules = rulesApi.loadLocalRules(localStorage, (msg, err) => console.warn(msg, err));
+        let globalRules = [];
         try {
-            const rules = await fetchJson('api/settings/highlight-rules');
-            state.highlightRules = {
-                keywords: Array.isArray(rules?.keywords) ? rules.keywords : [],
-                users: Array.isArray(rules?.users) ? rules.users : []
-            };
+            globalRules = await fetchJson('api/settings/rules');
         } catch (err) {
-            state.highlightRules = { keywords: [], users: [] };
-            console.warn('載入訊息高亮規則失敗：', err);
+            console.warn('載入全站規則失敗，本輪只套用本機規則：', err);
         }
+        state.rules = rulesApi.mergeRules(globalRules, localRules);
     }
 
-    // 取得訊息命中高亮規則的所有關鍵字（去重、依長度由長到短排序，避免短關鍵字先切斷長關鍵字）
+    // 命中判定全部委由 rules.js（本機規則與全站規則在 state.rules 裡已經合併過），
+    // 這裡只補上「目前群組」這個上下文
     function matchedHighlightKeywords(message) {
-        if (!message || typeof message.text !== 'string' || message.text.length === 0) {
-            return [];
-        }
-        const keywords = state.highlightRules?.keywords;
-        if (!Array.isArray(keywords) || keywords.length === 0) {
-            return [];
-        }
-
-        const textLower = message.text.toLowerCase();
-        const currentGroupId = state.groupId;
-        const matched = new Set();
-
-        for (const kwRule of keywords) {
-            if (!kwRule || !kwRule.keyword) {
-                continue;
-            }
-            const matchScope = kwRule.applyToAllGroups === true ||
-                (Array.isArray(kwRule.groupIds) && currentGroupId && kwRule.groupIds.includes(currentGroupId));
-            if (matchScope && textLower.includes(kwRule.keyword.toLowerCase())) {
-                matched.add(kwRule.keyword);
-            }
-        }
-
-        return Array.from(matched).sort((a, b) => b.length - a.length);
+        return rulesApi.matchedKeywords(state.rules, 'HighlightKeyword', message, state.groupId);
     }
 
     function isHighlighted(message) {
-        if (!message) {
-            return false;
-        }
-        if (matchedHighlightKeywords(message).length > 0) {
-            return true;
-        }
-
-        // 人員命中判定：message.userId 非空時比對
-        const users = state.highlightRules?.users;
-        if (Array.isArray(users) && users.length > 0 && message.userId) {
-            const currentGroupId = state.groupId;
-            for (const userRule of users) {
-                if (userRule && userRule.userId === message.userId) {
-                    if (userRule.groupId === null || userRule.groupId === currentGroupId) {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        return false;
+        return rulesApi.isHighlighted(state.rules, message, state.groupId);
     }
 
     function refreshHighlightClasses() {
@@ -487,25 +450,34 @@
         }
     }
 
+    // 找出某人在指定範圍下的高亮規則（可能同時有全站與本機各一條）。
+    // groupId 傳 null 代表「全部群組」那一條
+    function findUserHighlightRules(userId, groupId) {
+        return state.rules.filter(r =>
+            r.kind === 'HighlightUser'
+            && r.userId === userId
+            && (groupId === null ? r.applyToAllGroups : !r.applyToAllGroups && r.groupIds.includes(groupId)));
+    }
+
     function showAvatarContextMenu(anchorEvent, message) {
         if (!message || !message.userId) {
             return;
         }
 
-        const userRules = state.highlightRules?.users || [];
-        const allGroupRule = userRules.find(r => r.userId === message.userId && r.groupId === null);
-        const currentGroupRule = state.groupId
-            ? userRules.find(r => r.userId === message.userId && r.groupId === state.groupId)
-            : null;
+        const allGroupRules = findUserHighlightRules(message.userId, null);
+        const currentGroupRules = state.groupId
+            ? findUserHighlightRules(message.userId, state.groupId)
+            : [];
 
         const items = [];
 
-        // 全部群組項目
-        if (allGroupRule) {
+        // 選單只問範圍，不問要存到全站還是本機——儲存位置由設定頁的偏好決定，
+        // 每次右鍵都要多選一次會讓這個「快速加入」的入口變得不快
+        if (allGroupRules.length > 0) {
             items.push({
                 label: '取消高亮（全部群組）',
                 danger: false,
-                onSelect: () => removeHighlightUser(allGroupRule.id, 'all')
+                onSelect: () => removeHighlightUserRules(allGroupRules, 'all')
             });
         } else {
             items.push({
@@ -515,13 +487,12 @@
             });
         }
 
-        // 目前群組項目（有目前群組時才顯示）
         if (state.groupId) {
-            if (currentGroupRule) {
+            if (currentGroupRules.length > 0) {
                 items.push({
                     label: '取消高亮（目前群組）',
                     danger: false,
-                    onSelect: () => removeHighlightUser(currentGroupRule.id, 'current')
+                    onSelect: () => removeHighlightUserRules(currentGroupRules, 'current')
                 });
             } else {
                 items.push({
@@ -536,54 +507,90 @@
     }
 
     async function addHighlightUser(userId, groupId) {
+        const storeLocally = rulesApi.loadDefaultStore(localStorage) === 'local';
+        const scopeLabel = groupId === null ? '全部群組' : '目前群組';
+        const storeLabel = storeLocally ? '本機' : '全站';
+
+        if (storeLocally) {
+            const created = rulesApi.addLocalRule(localStorage, {
+                kind: 'HighlightUser',
+                userId,
+                applyToAllGroups: groupId === null,
+                groupIds: groupId === null ? [] : [groupId]
+            }, (msg) => showToast(msg, true));
+            if (!created) {
+                return;
+            }
+            state.rules.push(created);
+            refreshHighlightClasses();
+            showToast(`已將此人加入高亮（${scopeLabel}，${storeLabel}）`);
+            return;
+        }
+
         try {
-            const response = await fetch('api/settings/highlight-users', {
+            const response = await fetch('api/settings/rules', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ userId, groupId })
+                body: JSON.stringify({
+                    kind: 'HighlightUser',
+                    userId,
+                    applyToAllGroups: groupId === null,
+                    groupIds: groupId === null ? [] : [groupId]
+                })
             });
             if (!response.ok) {
                 showToast('操作失敗，請稍後再試', true);
                 return;
             }
             const created = await response.json();
-            if (!state.highlightRules) {
-                state.highlightRules = { keywords: [], users: [] };
-            }
-            if (!Array.isArray(state.highlightRules.users)) {
-                state.highlightRules.users = [];
-            }
-            const existsIndex = state.highlightRules.users.findIndex(u => u.id === created.id);
+            // API 對同一組合是冪等的，回來的可能是既有那一列——用 id 去重避免重複塞進快取
+            const existsIndex = state.rules.findIndex(r => r.source === 'global' && r.id === created.id);
+            const normalized = rulesApi.mergeRules([created], [])[0];
             if (existsIndex >= 0) {
-                state.highlightRules.users[existsIndex] = created;
+                state.rules[existsIndex] = normalized;
             } else {
-                state.highlightRules.users.push(created);
+                state.rules.push(normalized);
             }
 
             refreshHighlightClasses();
-            showToast(groupId === null ? '已將此人加入高亮（全部群組）' : '已將此人加入高亮（目前群組）');
+            showToast(`已將此人加入高亮（${scopeLabel}，${storeLabel}）`);
         } catch {
             showToast('操作失敗，請稍後再試', true);
         }
     }
 
-    async function removeHighlightUser(id, scope) {
-        try {
-            const response = await fetch(`api/settings/highlight-users/${encodeURIComponent(id)}`, {
-                method: 'DELETE'
-            });
-            if (!response.ok && response.status !== 404) {
-                showToast('操作失敗，請稍後再試', true);
-                return;
+    // 同一個人在同一個範圍下可能同時有全站與本機規則（例如先前在兩邊各加過一次）。
+    // 使用者按「取消高亮」的預期是「不要再高亮」，所以兩邊都要移除，不是只挑一條
+    async function removeHighlightUserRules(rules, scope) {
+        let allRemoved = true;
+        for (const rule of rules) {
+            if (rule.source === 'local') {
+                if (!rulesApi.removeLocalRule(localStorage, rule.localId, (msg) => showToast(msg, true))) {
+                    allRemoved = false;
+                }
+                continue;
             }
-            if (state.highlightRules?.users) {
-                state.highlightRules.users = state.highlightRules.users.filter(u => u.id !== id);
+            try {
+                const response = await fetch(`api/settings/rules/${encodeURIComponent(rule.id)}`, {
+                    method: 'DELETE'
+                });
+                // 404 當成已經不在了，一樣算移除成功
+                if (!response.ok && response.status !== 404) {
+                    allRemoved = false;
+                }
+            } catch {
+                allRemoved = false;
             }
+        }
 
-            refreshHighlightClasses();
+        const removedIds = new Set(rules.map(r => r.source === 'local' ? r.localId : r.id));
+        state.rules = state.rules.filter(r => !removedIds.has(r.source === 'local' ? r.localId : r.id));
+        refreshHighlightClasses();
+
+        if (allRemoved) {
             showToast(scope === 'all' ? '已取消此人的高亮（全部群組）' : '已取消此人的高亮（目前群組）');
-        } catch {
-            showToast('操作失敗，請稍後再試', true);
+        } else {
+            showToast('部分規則移除失敗，請稍後再試', true);
         }
     }
 
@@ -2947,7 +2954,7 @@
         // 設定 modal 關掉時，如果這次開啟期間真的改了東西（名稱顯示模式、關鍵字規則等），
         // settings.js 會發這個事件——重新載入目前群組的訊息視窗＋側欄，不用使用者自己重新整理
         document.addEventListener('messageservice:settings-changed', async () => {
-            await loadHighlightRules();
+            await loadRules();
             applyHighlightVisualSettings();
             if (state.groupId) {
                 selectGroup(state.groupId);
@@ -2956,7 +2963,7 @@
         });
 
         applyHighlightVisualSettings();
-        await loadHighlightRules();
+        await loadRules();
         loadGroups().catch(() => setConnectionOk(false));
         setInterval(pollNewer, POLL_INTERVAL_MS);
         setInterval(pollGroups, GROUP_POLL_INTERVAL_MS);
