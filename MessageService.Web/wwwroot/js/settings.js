@@ -32,58 +32,54 @@
         return group ? group.displayName : groupId;
     }
 
-    // === 關鍵字遮蔽 ===
+    // === 檢視端規則共用函式庫 ===
+    const {
+        loadLocalRules,
+        addLocalRule,
+        removeLocalRule,
+        loadDefaultStore,
+        saveDefaultStore,
+        mergeRules,
+        canStoreLocally
+    } = window.messageServiceRules;
 
-    function renderKeywordRow(keyword) {
-        const tr = document.createElement('tr');
+    // --- 新增隱藏關鍵字確認 modal 狀態與操作 ---
+    // 依既有樣板：靜態背景（backdrop:'static'）與待補關旗標，轉場結束後補關一次，避免卡死
+    let pendingHideKeywordConfirmHide = false;
+    let onHideKeywordConfirmed = null;
 
-        const keywordTd = document.createElement('td');
-        keywordTd.textContent = keyword.keyword;
-        tr.appendChild(keywordTd);
-
-        const replacementTd = document.createElement('td');
-        replacementTd.textContent = keyword.replacement ? `自訂：${keyword.replacement}` : '預設（等長 *）';
-        tr.appendChild(replacementTd);
-
-        const scopeTd = document.createElement('td');
-        scopeTd.textContent = keyword.applyToAllGroups
-            ? '全部群組'
-            : (keyword.groupIds.map(groupDisplayName).join('、') || '（未指定）');
-        tr.appendChild(scopeTd);
-
-        const actionTd = document.createElement('td');
-        const deleteBtn = document.createElement('button');
-        deleteBtn.type = 'button';
-        deleteBtn.className = 'btn btn-outline-danger btn-sm';
-        deleteBtn.textContent = '刪除';
-        deleteBtn.addEventListener('click', () => deleteKeyword(keyword.id));
-        actionTd.appendChild(deleteBtn);
-        tr.appendChild(actionTd);
-
-        return tr;
-    }
-
-    async function loadKeywords() {
-        const keywords = await fetchJson('api/settings/keywords');
-        els.keywordTbody.innerHTML = '';
-        for (const keyword of keywords) {
-            els.keywordTbody.appendChild(renderKeywordRow(keyword));
+    function openHideKeywordConfirmModal(keyword, onConfirm) {
+        pendingHideKeywordConfirmHide = false;
+        onHideKeywordConfirmed = onConfirm;
+        if (els.hideKeywordConfirmP1) {
+            els.hideKeywordConfirmP1.textContent = `確定要新增隱藏關鍵字「${keyword}」嗎？`;
         }
-    }
-
-    async function deleteKeyword(id) {
-        try {
-            await fetchJson(`api/settings/keywords/${id}`, { method: 'DELETE' });
-            settingsDirty = true;
-            showToast('已刪除規則');
-            await loadKeywords();
-        } catch {
-            showToast('刪除失敗', true);
+        if (els.hideKeywordConfirmBtn) {
+            els.hideKeywordConfirmBtn.disabled = false;
+            els.hideKeywordConfirmBtn.textContent = '確定新增';
         }
+        const modal = bootstrap.Modal.getOrCreateInstance(els.hideKeywordConfirmModal, {
+            backdrop: 'static',
+            keyboard: false
+        });
+        modal.show();
     }
 
-    function renderScopeCheckboxes() {
-        els.scopeGroupCheckboxes.innerHTML = '';
+    function hideHideKeywordConfirmModal() {
+        const instance = bootstrap.Modal.getInstance(els.hideKeywordConfirmModal);
+        if (!instance) {
+            return;
+        }
+        pendingHideKeywordConfirmHide = true;
+        instance.hide();
+    }
+
+    // --- 通用群組範圍核取方塊產生器 ---
+    function populateScopeCheckboxes(container, idPrefix) {
+        if (!container) {
+            return;
+        }
+        container.innerHTML = '';
         for (const group of groupsCache) {
             const wrap = document.createElement('div');
             wrap.className = 'form-check';
@@ -92,7 +88,7 @@
             input.className = 'form-check-input';
             input.type = 'checkbox';
             input.value = group.groupId;
-            input.id = `scope-group-${group.groupId}`;
+            input.id = `${idPrefix}-${group.groupId}`;
 
             const label = document.createElement('label');
             label.className = 'form-check-label';
@@ -101,39 +97,433 @@
 
             wrap.appendChild(input);
             wrap.appendChild(label);
-            els.scopeGroupCheckboxes.appendChild(wrap);
+            container.appendChild(wrap);
         }
     }
 
-    async function handleKeywordSubmit(event) {
+    // --- 搬移（複製）與刪除操作 ---
+    function copyRuleToLocal(config, rule) {
+        try {
+            const added = addLocalRule(localStorage, {
+                kind: rule.kind,
+                keyword: rule.keyword,
+                userId: rule.userId,
+                applyToAllGroups: rule.applyToAllGroups,
+                groupIds: rule.groupIds
+            }, (msg, err) => {
+                console.error(msg, err);
+            });
+            if (!added) {
+                showToast('複製到本機失敗', true);
+                return;
+            }
+            settingsDirty = true;
+            showToast('已複製到本機');
+            config.load();
+        } catch {
+            showToast('複製到本機失敗', true);
+        }
+    }
+
+    async function copyRuleToGlobal(config, rule) {
+        try {
+            await fetchJson('api/settings/rules', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    kind: rule.kind,
+                    keyword: rule.keyword,
+                    userId: rule.userId,
+                    applyToAllGroups: rule.applyToAllGroups,
+                    groupIds: rule.groupIds
+                })
+            });
+            settingsDirty = true;
+            showToast('已複製到全站');
+            await config.load();
+        } catch {
+            showToast('複製到全站失敗', true);
+        }
+    }
+
+    async function deleteRuleItem(config, rule) {
+        try {
+            if (rule.source === 'local') {
+                const removed = removeLocalRule(localStorage, rule.localId, (msg, err) => {
+                    console.error(msg, err);
+                });
+                if (!removed) {
+                    showToast('刪除本機規則失敗', true);
+                    return;
+                }
+            } else {
+                const url = config.apiUrl ? `${config.apiUrl}/${rule.id}` : `api/settings/rules/${rule.id}`;
+                await fetchJson(url, { method: 'DELETE' });
+            }
+            settingsDirty = true;
+            showToast('已刪除規則');
+            await config.load();
+        } catch {
+            showToast('刪除失敗', true);
+        }
+    }
+
+    // --- 通用關鍵字規則清單列建構 ---
+    function buildKeywordRuleRow(config, keyword) {
+        const tr = document.createElement('tr');
+
+        const keywordTd = document.createElement('td');
+        keywordTd.textContent = keyword.keyword;
+        tr.appendChild(keywordTd);
+
+        if (config.hasReplacement) {
+            const replacementTd = document.createElement('td');
+            replacementTd.textContent = keyword.replacement ? `自訂：${keyword.replacement}` : '預設（等長 *）';
+            tr.appendChild(replacementTd);
+        }
+
+        if (canStoreLocally(config.kind)) {
+            const sourceTd = document.createElement('td');
+            const sourceBadge = document.createElement('span');
+            sourceBadge.className = keyword.source === 'local' ? 'badge text-bg-info' : 'badge text-bg-secondary';
+            sourceBadge.textContent = keyword.source === 'local' ? '本機' : '全站';
+            sourceTd.appendChild(sourceBadge);
+            tr.appendChild(sourceTd);
+        }
+
+        const scopeTd = document.createElement('td');
+        scopeTd.textContent = keyword.applyToAllGroups
+            ? '全部群組'
+            : ((keyword.groupIds && keyword.groupIds.length > 0) ? keyword.groupIds.map(groupDisplayName).join('、') : '（未指定）');
+        tr.appendChild(scopeTd);
+
+        const actionTd = document.createElement('td');
+        if (canStoreLocally(config.kind)) {
+            const copyBtn = document.createElement('button');
+            copyBtn.type = 'button';
+            copyBtn.className = 'btn btn-outline-secondary btn-sm me-1';
+            copyBtn.textContent = keyword.source === 'local' ? '複製到全站' : '複製到本機';
+            copyBtn.addEventListener('click', () => {
+                if (keyword.source === 'local') {
+                    copyRuleToGlobal(config, keyword);
+                } else {
+                    copyRuleToLocal(config, keyword);
+                }
+            });
+            actionTd.appendChild(copyBtn);
+        }
+
+        const deleteBtn = document.createElement('button');
+        deleteBtn.type = 'button';
+        deleteBtn.className = 'btn btn-outline-danger btn-sm';
+        deleteBtn.textContent = '刪除';
+        deleteBtn.addEventListener('click', () => deleteRuleItem(config, keyword));
+        actionTd.appendChild(deleteBtn);
+        tr.appendChild(actionTd);
+
+        return tr;
+    }
+
+    async function loadKeywordRules(config) {
+        let rules = [];
+        if (config.kind === null) {
+            const globalKeywords = await fetchJson(config.apiUrl);
+            rules = (globalKeywords || []).map(k => ({ ...k, source: 'global' }));
+        } else {
+            const globalRules = await fetchJson(config.apiUrl);
+            const localRules = canStoreLocally(config.kind) ? loadLocalRules(localStorage) : [];
+            const merged = mergeRules(globalRules, localRules);
+            rules = merged.filter(r => r.kind === config.kind);
+        }
+        const tbody = $(config.tbodyId);
+        tbody.innerHTML = '';
+        for (const rule of rules) {
+            tbody.appendChild(buildKeywordRuleRow(config, rule));
+        }
+    }
+
+    async function submitKeywordRule(config, event) {
         event.preventDefault();
-        const keyword = els.keywordInput.value.trim();
+        const keywordInput = $(config.keywordInputId);
+        const keyword = keywordInput.value.trim();
         if (!keyword) {
             return;
         }
 
-        const replacement = els.replacementCustom.checked ? els.replacementInput.value.trim() || null : null;
-        const applyToAllGroups = els.scopeAll.checked;
+        const scopeAll = $(config.scopeAllId);
+        const scopeCheckboxes = $(config.scopeCheckboxesId);
+        const applyToAllGroups = scopeAll.checked;
         const groupIds = applyToAllGroups
             ? []
-            : Array.from(els.scopeGroupCheckboxes.querySelectorAll('input:checked')).map(i => i.value);
+            : Array.from(scopeCheckboxes.querySelectorAll('input:checked')).map(i => i.value);
 
-        try {
-            await fetchJson('api/settings/keywords', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ keyword, replacement, applyToAllGroups, groupIds })
-            });
+        let replacement = null;
+        if (config.hasReplacement && config.replacementCustomId && config.replacementInputId) {
+            const customRadio = $(config.replacementCustomId);
+            const replacementInput = $(config.replacementInputId);
+            replacement = customRadio.checked ? (replacementInput.value.trim() || null) : null;
+        }
+
+        let isLocal = false;
+        if (canStoreLocally(config.kind) && config.storeLocalId) {
+            const localRadio = $(config.storeLocalId);
+            if (localRadio && localRadio.checked) {
+                isLocal = true;
+            }
+        }
+
+        const executeCreate = async () => {
+            if (isLocal) {
+                const added = addLocalRule(localStorage, {
+                    kind: config.kind,
+                    keyword,
+                    applyToAllGroups,
+                    groupIds
+                }, (msg, err) => {
+                    console.error(msg, err);
+                });
+                if (!added) {
+                    showToast('新增本機規則失敗', true);
+                    return;
+                }
+            } else {
+                const body = config.hasReplacement
+                    ? { keyword, replacement, applyToAllGroups, groupIds }
+                    : { kind: config.kind, keyword, applyToAllGroups, groupIds };
+                await fetchJson(config.apiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body)
+                });
+            }
             settingsDirty = true;
             showToast('已新增規則');
-            els.keywordForm.reset();
-            els.replacementInput.disabled = true;
-            els.scopeGroupCheckboxes.classList.add('d-none');
-            await loadKeywords();
-        } catch {
-            showToast('新增失敗', true);
+            const form = $(config.formId);
+            form.reset();
+            if (config.hasReplacement && config.replacementInputId) {
+                $(config.replacementInputId).disabled = true;
+            }
+            scopeCheckboxes.classList.add('d-none');
+            await config.load();
+        };
+
+        if (config.requireConfirm) {
+            openHideKeywordConfirmModal(keyword, async () => {
+                try {
+                    await executeCreate();
+                } catch {
+                    showToast('新增失敗', true);
+                }
+            });
+        } else {
+            try {
+                await executeCreate();
+            } catch {
+                showToast('新增失敗', true);
+            }
         }
     }
+
+    // --- 通用人員規則清單列建構 ---
+    function buildUserRuleRow(config, user) {
+        const tr = document.createElement('tr');
+
+        const nameTd = document.createElement('td');
+        nameTd.textContent = user.displayName || user.userId;
+        nameTd.title = user.userId;
+        tr.appendChild(nameTd);
+
+        if (canStoreLocally(config.kind)) {
+            const sourceTd = document.createElement('td');
+            const sourceBadge = document.createElement('span');
+            sourceBadge.className = user.source === 'local' ? 'badge text-bg-info' : 'badge text-bg-secondary';
+            sourceBadge.textContent = user.source === 'local' ? '本機' : '全站';
+            sourceTd.appendChild(sourceBadge);
+            tr.appendChild(sourceTd);
+        }
+
+        const scopeTd = document.createElement('td');
+        if (user.applyToAllGroups) {
+            scopeTd.textContent = '全部群組';
+        } else if (user.groupName) {
+            scopeTd.textContent = user.groupName;
+        } else if (user.groupIds && user.groupIds.length > 0) {
+            scopeTd.textContent = user.groupIds.map(groupDisplayName).join('、');
+        } else if (user.groupId != null) {
+            scopeTd.textContent = groupDisplayName(user.groupId);
+        } else {
+            scopeTd.textContent = '全部群組';
+        }
+        tr.appendChild(scopeTd);
+
+        const actionTd = document.createElement('td');
+        if (canStoreLocally(config.kind)) {
+            const copyBtn = document.createElement('button');
+            copyBtn.type = 'button';
+            copyBtn.className = 'btn btn-outline-secondary btn-sm me-1';
+            copyBtn.textContent = user.source === 'local' ? '複製到全站' : '複製到本機';
+            copyBtn.addEventListener('click', () => {
+                if (user.source === 'local') {
+                    copyRuleToGlobal(config, user);
+                } else {
+                    copyRuleToLocal(config, user);
+                }
+            });
+            actionTd.appendChild(copyBtn);
+        }
+
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'btn btn-outline-danger btn-sm';
+        removeBtn.textContent = '移除';
+        removeBtn.addEventListener('click', () => deleteRuleItem(config, user));
+        actionTd.appendChild(removeBtn);
+        tr.appendChild(actionTd);
+
+        return tr;
+    }
+
+    async function loadUserRules(config) {
+        const globalRules = await fetchJson('api/settings/rules');
+        const localRules = canStoreLocally(config.kind) ? loadLocalRules(localStorage) : [];
+        const merged = mergeRules(globalRules, localRules);
+        const rules = merged.filter(r => r.kind === config.kind);
+
+        const localUserRules = rules.filter(r => r.source === 'local');
+        if (localUserRules.length > 0) {
+            let allUsersCache = null;
+            await Promise.all(localUserRules.map(async rule => {
+                if (rule.applyToAllGroups) {
+                    if (!allUsersCache) {
+                        try {
+                            allUsersCache = await fetchJson('api/users');
+                        } catch {
+                            allUsersCache = [];
+                        }
+                    }
+                    const found = (allUsersCache || []).find(u => u.userId === rule.userId);
+                    rule.displayName = found ? found.displayName : rule.userId;
+                } else {
+                    const groupId = (rule.groupIds && rule.groupIds[0]) || null;
+                    if (groupId) {
+                        try {
+                            const resolved = await fetchJson(`api/groups/${encodeURIComponent(groupId)}/members/resolved?ids=${encodeURIComponent(rule.userId)}`);
+                            rule.displayName = (resolved && resolved[0] && resolved[0].displayName) ? resolved[0].displayName : rule.userId;
+                        } catch {
+                            rule.displayName = rule.userId;
+                        }
+                        rule.groupName = groupDisplayName(groupId);
+                    } else {
+                        rule.displayName = rule.userId;
+                    }
+                }
+            }));
+        }
+
+        const emptyEl = $(config.emptyId);
+        if (emptyEl) {
+            emptyEl.classList.toggle('d-none', rules.length > 0);
+        }
+        const tbody = $(config.tbodyId);
+        tbody.innerHTML = '';
+        for (const user of rules) {
+            tbody.appendChild(buildUserRuleRow(config, user));
+        }
+    }
+
+    // --- 偏好設定：右鍵新增人員預設儲存位置 ---
+    function initHighlightDefaultStore() {
+        const defaultStore = loadDefaultStore(localStorage);
+        if (defaultStore === 'local') {
+            els.highlightDefaultStoreLocal.checked = true;
+        } else {
+            els.highlightDefaultStoreGlobal.checked = true;
+        }
+
+        const onChange = () => {
+            const val = els.highlightDefaultStoreLocal.checked ? 'local' : 'global';
+            saveDefaultStore(localStorage, val);
+            settingsDirty = true;
+        };
+        els.highlightDefaultStoreGlobal.addEventListener('change', onChange);
+        els.highlightDefaultStoreLocal.addEventListener('change', onChange);
+    }
+
+    const KEYWORD_CONFIGS = [
+        {
+            kind: null,
+            apiUrl: 'api/settings/keywords',
+            hasReplacement: true,
+            tbodyId: 'keyword-tbody',
+            formId: 'keyword-form',
+            keywordInputId: 'keyword-input',
+            replacementInputId: 'replacement-input',
+            replacementCustomId: 'replacement-custom',
+            scopeAllId: 'scope-all',
+            scopeSelectedId: 'scope-selected',
+            scopeCheckboxesId: 'scope-group-checkboxes',
+            scopeIdPrefix: 'scope-group'
+        },
+        {
+            kind: 'HighlightKeyword',
+            apiUrl: 'api/settings/rules',
+            hasReplacement: false,
+            tbodyId: 'highlight-keyword-tbody',
+            formId: 'highlight-keyword-form',
+            keywordInputId: 'highlight-keyword-input',
+            storeGlobalId: 'highlight-keyword-store-global',
+            storeLocalId: 'highlight-keyword-store-local',
+            scopeAllId: 'highlight-scope-all',
+            scopeSelectedId: 'highlight-scope-selected',
+            scopeCheckboxesId: 'highlight-scope-group-checkboxes',
+            scopeIdPrefix: 'highlight-scope-group'
+        },
+        {
+            kind: 'MergeKeyword',
+            apiUrl: 'api/settings/rules',
+            hasReplacement: false,
+            tbodyId: 'merge-keyword-tbody',
+            formId: 'merge-keyword-form',
+            keywordInputId: 'merge-keyword-input',
+            storeGlobalId: 'merge-keyword-store-global',
+            storeLocalId: 'merge-keyword-store-local',
+            scopeAllId: 'merge-scope-all',
+            scopeSelectedId: 'merge-scope-selected',
+            scopeCheckboxesId: 'merge-scope-group-checkboxes',
+            scopeIdPrefix: 'merge-scope-group'
+        },
+        {
+            kind: 'HideKeyword',
+            apiUrl: 'api/settings/rules',
+            hasReplacement: false,
+            tbodyId: 'hide-keyword-tbody',
+            formId: 'hide-keyword-form',
+            keywordInputId: 'hide-keyword-input',
+            scopeAllId: 'hide-scope-all',
+            scopeSelectedId: 'hide-scope-selected',
+            scopeCheckboxesId: 'hide-scope-group-checkboxes',
+            scopeIdPrefix: 'hide-scope-group',
+            requireConfirm: true
+        }
+    ];
+
+    const USER_CONFIGS = [
+        {
+            kind: 'HighlightUser',
+            apiUrl: 'api/settings/rules',
+            tbodyId: 'highlight-user-tbody',
+            emptyId: 'highlight-users-empty'
+        },
+        {
+            kind: 'HideUser',
+            apiUrl: 'api/settings/rules',
+            tbodyId: 'hide-user-tbody',
+            emptyId: 'hide-users-empty'
+        }
+    ];
+
+    KEYWORD_CONFIGS.forEach(c => { c.load = () => loadKeywordRules(c); });
+    USER_CONFIGS.forEach(c => { c.load = () => loadUserRules(c); });
 
     // === 訊息高亮（高亮關鍵字、高亮人員、顯示效果） ===
 
@@ -167,150 +557,6 @@
     ];
 
     let highlightColors = [...DEFAULT_HIGHLIGHT_COLORS];
-
-    // --- 高亮關鍵字 ---
-
-    function renderHighlightKeywordRow(keyword) {
-        const tr = document.createElement('tr');
-
-        const keywordTd = document.createElement('td');
-        keywordTd.textContent = keyword.keyword;
-        tr.appendChild(keywordTd);
-
-        const scopeTd = document.createElement('td');
-        scopeTd.textContent = keyword.applyToAllGroups
-            ? '全部群組'
-            : (keyword.groupIds.map(groupDisplayName).join('、') || '（未指定）');
-        tr.appendChild(scopeTd);
-
-        const actionTd = document.createElement('td');
-        const deleteBtn = document.createElement('button');
-        deleteBtn.type = 'button';
-        deleteBtn.className = 'btn btn-outline-danger btn-sm';
-        deleteBtn.textContent = '刪除';
-        deleteBtn.addEventListener('click', () => deleteHighlightKeyword(keyword.id));
-        actionTd.appendChild(deleteBtn);
-        tr.appendChild(actionTd);
-
-        return tr;
-    }
-
-    async function loadHighlightKeywords() {
-        const keywords = await fetchJson('api/settings/highlight-keywords');
-        els.highlightKeywordTbody.innerHTML = '';
-        for (const keyword of keywords) {
-            els.highlightKeywordTbody.appendChild(renderHighlightKeywordRow(keyword));
-        }
-    }
-
-    async function deleteHighlightKeyword(id) {
-        try {
-            await fetchJson(`api/settings/highlight-keywords/${id}`, { method: 'DELETE' });
-            settingsDirty = true;
-            showToast('已刪除高亮關鍵字');
-            await loadHighlightKeywords();
-        } catch {
-            showToast('刪除失敗', true);
-        }
-    }
-
-    function renderHighlightScopeCheckboxes() {
-        els.highlightScopeGroupCheckboxes.innerHTML = '';
-        for (const group of groupsCache) {
-            const wrap = document.createElement('div');
-            wrap.className = 'form-check';
-
-            const input = document.createElement('input');
-            input.className = 'form-check-input';
-            input.type = 'checkbox';
-            input.value = group.groupId;
-            input.id = `highlight-scope-group-${group.groupId}`;
-
-            const label = document.createElement('label');
-            label.className = 'form-check-label';
-            label.setAttribute('for', input.id);
-            label.textContent = group.displayName;
-
-            wrap.appendChild(input);
-            wrap.appendChild(label);
-            els.highlightScopeGroupCheckboxes.appendChild(wrap);
-        }
-    }
-
-    async function handleHighlightKeywordSubmit(event) {
-        event.preventDefault();
-        const keyword = els.highlightKeywordInput.value.trim();
-        if (!keyword) {
-            return;
-        }
-
-        const applyToAllGroups = els.highlightScopeAll.checked;
-        const groupIds = applyToAllGroups
-            ? []
-            : Array.from(els.highlightScopeGroupCheckboxes.querySelectorAll('input:checked')).map(i => i.value);
-
-        try {
-            await fetchJson('api/settings/highlight-keywords', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ keyword, applyToAllGroups, groupIds })
-            });
-            settingsDirty = true;
-            showToast('已新增高亮關鍵字');
-            els.highlightKeywordForm.reset();
-            els.highlightScopeGroupCheckboxes.classList.add('d-none');
-            await loadHighlightKeywords();
-        } catch {
-            showToast('新增失敗', true);
-        }
-    }
-
-    // --- 高亮人員 ---
-
-    function renderHighlightUserRow(user) {
-        const tr = document.createElement('tr');
-
-        const nameTd = document.createElement('td');
-        nameTd.textContent = user.displayName;
-        tr.appendChild(nameTd);
-
-        const scopeTd = document.createElement('td');
-        scopeTd.textContent = user.groupId == null ? '全部群組' : (user.groupName || '（未知群組）');
-        tr.appendChild(scopeTd);
-
-        const actionTd = document.createElement('td');
-        const removeBtn = document.createElement('button');
-        removeBtn.type = 'button';
-        removeBtn.className = 'btn btn-outline-danger btn-sm';
-        removeBtn.textContent = '移除';
-        removeBtn.addEventListener('click', () => deleteHighlightUser(user.id));
-        actionTd.appendChild(removeBtn);
-        tr.appendChild(actionTd);
-
-        return tr;
-    }
-
-    async function loadHighlightUsers() {
-        const users = await fetchJson('api/settings/highlight-users');
-        els.highlightUsersEmpty.classList.toggle('d-none', Boolean(users && users.length > 0));
-        els.highlightUserTbody.innerHTML = '';
-        if (users) {
-            for (const user of users) {
-                els.highlightUserTbody.appendChild(renderHighlightUserRow(user));
-            }
-        }
-    }
-
-    async function deleteHighlightUser(id) {
-        try {
-            await fetchJson(`api/settings/highlight-users/${id}`, { method: 'DELETE' });
-            settingsDirty = true;
-            showToast('已移除人員高亮');
-            await loadHighlightUsers();
-        } catch {
-            showToast('移除失敗', true);
-        }
-    }
 
     // --- 顯示效果（流動開關與顏色） ---
 
@@ -989,23 +1235,14 @@
     function wireElements() {
         els.fontBasePxInput = $('font-base-px-input');
         els.fullWidthToggle = $('full-width-toggle');
-        els.keywordTbody = $('keyword-tbody');
-        els.keywordForm = $('keyword-form');
-        els.keywordInput = $('keyword-input');
         els.replacementDefault = $('replacement-default');
         els.replacementCustom = $('replacement-custom');
         els.replacementInput = $('replacement-input');
-        els.scopeAll = $('scope-all');
-        els.scopeSelected = $('scope-selected');
-        els.scopeGroupCheckboxes = $('scope-group-checkboxes');
-        els.highlightKeywordTbody = $('highlight-keyword-tbody');
-        els.highlightKeywordForm = $('highlight-keyword-form');
-        els.highlightKeywordInput = $('highlight-keyword-input');
-        els.highlightScopeAll = $('highlight-scope-all');
-        els.highlightScopeSelected = $('highlight-scope-selected');
-        els.highlightScopeGroupCheckboxes = $('highlight-scope-group-checkboxes');
-        els.highlightUserTbody = $('highlight-user-tbody');
-        els.highlightUsersEmpty = $('highlight-users-empty');
+        els.highlightDefaultStoreGlobal = $('highlight-default-store-global');
+        els.highlightDefaultStoreLocal = $('highlight-default-store-local');
+        els.hideKeywordConfirmModal = $('hide-keyword-confirm-modal');
+        els.hideKeywordConfirmP1 = $('hide-keyword-confirm-p1');
+        els.hideKeywordConfirmBtn = $('hide-keyword-confirm-btn');
         els.highlightFlowToggle = $('highlight-flow-toggle');
         els.highlightOpacityRange = $('highlight-opacity-range');
         els.highlightOpacityValue = $('highlight-opacity-value');
@@ -1039,16 +1276,53 @@
         initFontBasePx();
         initFullWidthToggle();
         initHighlightVisualSettings();
+        initHighlightDefaultStore();
+
+        for (const config of KEYWORD_CONFIGS) {
+            const form = $(config.formId);
+            if (form) {
+                form.addEventListener('submit', (e) => submitKeywordRule(config, e));
+            }
+            const scopeSelected = $(config.scopeSelectedId);
+            const scopeCheckboxes = $(config.scopeCheckboxesId);
+            const scopeAll = $(config.scopeAllId);
+            if (scopeSelected && scopeCheckboxes) {
+                scopeSelected.addEventListener('change', () => scopeCheckboxes.classList.remove('d-none'));
+            }
+            if (scopeAll && scopeCheckboxes) {
+                scopeAll.addEventListener('change', () => scopeCheckboxes.classList.add('d-none'));
+            }
+        }
 
         els.replacementCustom.addEventListener('change', () => { els.replacementInput.disabled = false; });
         els.replacementDefault.addEventListener('change', () => { els.replacementInput.disabled = true; });
-        els.scopeSelected.addEventListener('change', () => els.scopeGroupCheckboxes.classList.remove('d-none'));
-        els.scopeAll.addEventListener('change', () => els.scopeGroupCheckboxes.classList.add('d-none'));
-        els.keywordForm.addEventListener('submit', handleKeywordSubmit);
 
-        els.highlightScopeSelected.addEventListener('change', () => els.highlightScopeGroupCheckboxes.classList.remove('d-none'));
-        els.highlightScopeAll.addEventListener('change', () => els.highlightScopeGroupCheckboxes.classList.add('d-none'));
-        els.highlightKeywordForm.addEventListener('submit', handleHighlightKeywordSubmit);
+        els.hideKeywordConfirmModal.addEventListener('shown.bs.modal', () => {
+            if (pendingHideKeywordConfirmHide) {
+                pendingHideKeywordConfirmHide = false;
+                bootstrap.Modal.getInstance(els.hideKeywordConfirmModal)?.hide();
+            }
+        });
+        els.hideKeywordConfirmModal.addEventListener('hidden.bs.modal', () => {
+            pendingHideKeywordConfirmHide = false;
+            onHideKeywordConfirmed = null;
+            if (els.settingsModal && els.settingsModal.classList.contains('show')) {
+                document.body.classList.add('modal-open');
+            }
+        });
+        els.hideKeywordConfirmBtn.addEventListener('click', async () => {
+            if (typeof onHideKeywordConfirmed === 'function') {
+                els.hideKeywordConfirmBtn.disabled = true;
+                els.hideKeywordConfirmBtn.textContent = '處理中…';
+                try {
+                    await onHideKeywordConfirmed();
+                } finally {
+                    hideHideKeywordConfirmModal();
+                }
+            } else {
+                hideHideKeywordConfirmModal();
+            }
+        });
 
         document.querySelectorAll('input[name="display-mode"]').forEach(
             radio => radio.addEventListener('change', handleDisplayModeChange));
@@ -1090,8 +1364,9 @@
 
     async function loadInitialData() {
         groupsCache = await fetchJson('api/groups');
-        renderScopeCheckboxes();
-        renderHighlightScopeCheckboxes();
+        for (const config of KEYWORD_CONFIGS) {
+            populateScopeCheckboxes($(config.scopeCheckboxesId), config.scopeIdPrefix);
+        }
 
         els.aliasGroupFilter.innerHTML = '';
         const allOption = document.createElement('option');
@@ -1106,7 +1381,8 @@
         }
 
         await Promise.all([
-            loadKeywords(), loadHighlightKeywords(), loadHighlightUsers(),
+            ...KEYWORD_CONFIGS.map(c => c.load()),
+            ...USER_CONFIGS.map(c => c.load()),
             loadDisplaySettings(), loadPiiMaskingSettings(), loadRetentionSettings(),
             loadDatabaseStatus(), loadHostHeartbeats(), loadMessageFlow()
         ]);
