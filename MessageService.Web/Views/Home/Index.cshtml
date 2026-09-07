@@ -135,6 +135,8 @@
 @await Html.PartialAsync("_SettingsModal")
 
 @section Scripts {
+    @* rules.js 要排在前面：chat.js 與 settings.js 都從 window.messageServiceRules 取用 *@
+    <script src="~/js/rules.js" asp-append-version="true"></script>
     <script src="~/js/chat.js" asp-append-version="true"></script>
     <script src="~/js/settings.js" asp-append-version="true"></script>
 }
