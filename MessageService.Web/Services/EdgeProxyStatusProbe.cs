@@ -78,7 +78,7 @@ public class EdgeProxyStatusProbe(
             var requestUri = new Uri(baseUri, "proxy-admin/errors");
             targetDescription = requestUri.ToString();
 
-            var response = await client.GetAsync(requestUri, cancellationToken);
+            using var response = await client.GetAsync(requestUri, cancellationToken);
             if (!response.IsSuccessStatusCode)
             {
                 throw new HttpRequestException(

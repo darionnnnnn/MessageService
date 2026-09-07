@@ -96,10 +96,7 @@ public class MessagesController(
             for (var iteration = 0; iteration < MaxRefetchIterations; iteration++)
             {
                 IQueryable<GroupMessage> query = dbContext.GroupMessages.Where(m => m.GroupId == groupId);
-                if (hiddenUserIds.Count > 0)
-                {
-                    query = query.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
-                }
+                query = query.ExcludeHiddenUsers(hiddenUserIds);
 
                 if (currentAfterId is { } after)
                 {
@@ -112,10 +109,7 @@ public class MessagesController(
                     // 使用者會一直按「載入更早」卻什麼都不會出現
                     IQueryable<GroupMessage> olderQuery = dbContext.GroupMessages
                         .Where(m => m.GroupId == groupId && m.Id < before);
-                    if (hiddenUserIds.Count > 0)
-                    {
-                        olderQuery = olderQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
-                    }
+                    olderQuery = olderQuery.ExcludeHiddenUsers(hiddenUserIds);
 
                     var nextOlder = await olderQuery
                         .OrderByDescending(m => m.Id)
@@ -170,10 +164,7 @@ public class MessagesController(
                     var oldestBatchId = unfilteredRows[0].Id;
                     IQueryable<GroupMessage> olderExistQuery = dbContext.GroupMessages
                         .Where(m => m.GroupId == groupId && m.Id < oldestBatchId);
-                    if (hiddenUserIds.Count > 0)
-                    {
-                        olderExistQuery = olderExistQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
-                    }
+                    olderExistQuery = olderExistQuery.ExcludeHiddenUsers(hiddenUserIds);
 
                     var hasOlder = await olderExistQuery.AnyAsync(cancellationToken);
                     if (hasOlder)
@@ -266,10 +257,7 @@ public class MessagesController(
             {
                 IQueryable<GroupMessage> latestQuery = dbContext.GroupMessages
                     .Where(m => m.GroupId == groupId);
-                if (hiddenUserIds.Count > 0)
-                {
-                    latestQuery = latestQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
-                }
+                latestQuery = latestQuery.ExcludeHiddenUsers(hiddenUserIds);
 
                 latestId = await latestQuery
                     .Select(m => (long?)m.Id)
@@ -281,10 +269,7 @@ public class MessagesController(
         var oldestFetchedId = unfilteredRows.Count > 0 ? unfilteredRows[0].Id : beforeId ?? long.MaxValue;
         IQueryable<GroupMessage> olderHistoryQuery = dbContext.GroupMessages
             .Where(m => m.GroupId == groupId && m.Id < oldestFetchedId);
-        if (hiddenUserIds.Count > 0)
-        {
-            olderHistoryQuery = olderHistoryQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
-        }
+        olderHistoryQuery = olderHistoryQuery.ExcludeHiddenUsers(hiddenUserIds);
 
         var hasMore = afterId is null && await olderHistoryQuery.AnyAsync(cancellationToken);
 
@@ -324,11 +309,8 @@ public class MessagesController(
         IQueryable<GroupMessage> newerQuery = dbContext.GroupMessages
             .Where(m => m.GroupId == groupId && m.Id > around);
 
-        if (hiddenUserIds.Count > 0)
-        {
-            olderQuery = olderQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
-            newerQuery = newerQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
-        }
+        olderQuery = olderQuery.ExcludeHiddenUsers(hiddenUserIds);
+        newerQuery = newerQuery.ExcludeHiddenUsers(hiddenUserIds);
 
         var olderOrEqual = await olderQuery
             .OrderByDescending(m => m.Id)
@@ -448,10 +430,7 @@ public class MessagesController(
         if (groupId is not null)
         {
             var hiddenUserIds = maskingRules.GetHiddenUserIds(groupId);
-            if (hiddenUserIds.Count > 0)
-            {
-                textQuery = textQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
-            }
+            textQuery = textQuery.ExcludeHiddenUsers(hiddenUserIds);
         }
 
         if (encryptionOptions.Value.Enabled)

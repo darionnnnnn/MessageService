@@ -275,7 +275,7 @@ AllInOne 模式的訊息也只是在 outbox 裡等，恢復後自動排空，不
 
 ### 批次 ingest（拆機模式的 outbox 排空吞吐）
 
-Edge 端排空 outbox 時預設一次 HTTP 請求送整批（`Outbox:BatchSize` 筆為單位），取代逐筆各自
+Edge 端排空 outbox 時預設一次 HTTP 請求送整批（`Outbox:BatchSize` 筆為單位），不是逐筆各自
 一次 round-trip。Core 端依序落地、回傳逐筆結果（成功／永久拒絕各自標記）；批次中途遇到
 **暫時性失敗**（例如連線中斷）視為整批這次沒處理完，直接讓 outbox 那批整體照退避排程重試——
 已經成功的項目重送是安全的（`IIngestSink` 的冪等保證），不需要逐筆記錄
@@ -372,7 +372,7 @@ Core 則沒有問題（參數預設值就是舊行為）。`startupAgeSeconds`�
   `Groups.LastMessageId/At` 是「查 MAX → UPDATE」兩步，兩台交錯會把指標寫成互相覆蓋的舊值。
   要橫向擴充只該擴 Viewer。Viewer 並非純讀：它有刪除群組／刪除歷史訊息的端點，
   多台同時對同一個群組操作沒有互斥（刪除本身冪等，第二台拿到 404）。
-- **outbox 批次排空的吞吐量提升沒有正式量測**：Edge→Core 的 round-trip 從逐筆改成整批，
+- **outbox 批次排空的吞吐量提升沒有正式量測**：Edge→Core 的 round-trip 以整批為單位，
   理論上吞吐量會明顯提升，但目前只有功能面的等價性測試，沒有實際負載下的量測數據。
 - **遮蔽規則快取在拆機部署下有最長 30 秒的漂移窗口**：`MaskingService` 把遮蔽設定與規則
   （顯示模式、關鍵字、別名、個資偵測開關）快取 30 秒在程序記憶體裡，`SettingsController`

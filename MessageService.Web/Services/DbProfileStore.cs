@@ -190,6 +190,13 @@ public class DbProfileStore(MessageDbContext dbContext, FieldCipher cipher, ILog
     private async Task ApplyGroupUpsertAsync(string groupId, GroupSummary summary, CancellationToken cancellationToken)
     {
         var existing = await dbContext.Groups.FindAsync([groupId], cancellationToken);
+        if (existing is null && string.IsNullOrWhiteSpace(summary.GroupName))
+        {
+            // 只帶圖檔、沒有名稱的 upsert 是圖檔階段送來的：這一列在名稱階段之後被刪掉了
+            // （使用者從檢視端刪群組）。這時建列會生出一個沒有名字、也不會再出現在側欄的殭屍群組，
+            // 直接放棄比較對；下一則訊息落地會重新走完整的名稱階段
+            return;
+        }
         if (existing is null)
         {
             var entity = new Group
@@ -259,6 +266,11 @@ public class DbProfileStore(MessageDbContext dbContext, FieldCipher cipher, ILog
     private async Task ApplyMemberUpsertAsync(string groupId, string userId, MemberProfile profile, CancellationToken cancellationToken)
     {
         var existing = await dbContext.GroupMembers.FindAsync([groupId, userId], cancellationToken);
+        if (existing is null && string.IsNullOrWhiteSpace(profile.DisplayName))
+        {
+            // 同上：成員列被刪（刪群組會連成員快取一起刪）後才輪到圖檔階段，不建無名成員
+            return;
+        }
         if (existing is null)
         {
             var entity = new GroupMember

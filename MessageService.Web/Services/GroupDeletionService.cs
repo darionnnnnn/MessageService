@@ -77,13 +77,26 @@ public class GroupDeletionService(
         // 不刪的話會留下指向已不存在群組的殭屍規則：設定頁的「套用範圍」會退回顯示原始
         // LINE groupId，而且 bot 重新加入同一個群組時舊規則會靜默復活。
         // 清掉該群組的範圍後，若規則為非全部群組且已無任何套用群組，整條規則一併刪除。
+        // 先記下哪些規則的範圍含這個群組，第二段刪除只限縮在這些規則裡——
+        // 否則「非全部群組且範圍為空」的條件會連跟這個群組無關、只是範圍留白的規則一起刪掉
+        var affectedRuleIds = await dbContext.ViewerRuleGroups
+            .Where(g => g.GroupId == groupId)
+            .Select(g => g.ViewerRuleId)
+            .Distinct()
+            .ToListAsync(ct);
+
         var ruleScopeCount = await dbContext.ViewerRuleGroups
             .Where(g => g.GroupId == groupId)
             .ExecuteDeleteAsync(ct);
 
-        await dbContext.ViewerRules
-            .Where(r => !r.ApplyToAllGroups && !dbContext.ViewerRuleGroups.Any(g => g.ViewerRuleId == r.Id))
-            .ExecuteDeleteAsync(ct);
+        if (affectedRuleIds.Count > 0)
+        {
+            await dbContext.ViewerRules
+                .Where(r => affectedRuleIds.Contains(r.Id)
+                    && !r.ApplyToAllGroups
+                    && !dbContext.ViewerRuleGroups.Any(g => g.ViewerRuleId == r.Id))
+                .ExecuteDeleteAsync(ct);
+        }
 
         await dbContext.Groups
             .Where(g => g.GroupId == groupId)

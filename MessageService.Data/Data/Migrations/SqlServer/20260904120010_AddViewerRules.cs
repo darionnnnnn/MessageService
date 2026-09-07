@@ -138,6 +138,9 @@ WHERE GroupId IS NOT NULL;
                 });
 
             // 2. 搬回資料
+            // 有損還原：舊模型的 HighlightUsers 一列只有一個 GroupId，新模型的人員規則可以指定多個群組。
+            // 降級時多群組的人員規則只留字母序最小的那一個群組，其餘無法表達、會被丟掉。
+            // 這是回退到舊版程式碼的最後手段，不是資料層的常態操作。
             migrationBuilder.Sql(@"
 SET IDENTITY_INSERT HighlightKeywords ON;
 

@@ -149,8 +149,8 @@ dotnet publish MessageService.Web -c Release -o C:\Deploy\MessageService
 | 兩份以上後綴檔 | **擋啟動**，錯誤訊息列出找到的檔名 |
 | 一份都沒有 | 走 `appsettings.Production.json` ＋ `Deployment:Mode`（既有部署不受影響） |
 
-後綴檔位於設定鏈最上層，**也高於環境變數與命令列參數**——原本用 `Deployment__Mode`
-之類環境變數覆寫設定的部署，改用後綴檔後那些環境變數會失效。唯一比後綴檔優先權更高的是
+後綴檔位於設定鏈最上層，**也高於環境變數與命令列參數**——同時設了 `Deployment__Mode`
+之類環境變數的部署，以後綴檔為準、環境變數不生效。唯一比後綴檔優先權更高的是
 Edge 的加密設定檔 `Db\edge-settings.dat`。
 
 合法後綴是 `AllInOne`／`Edge`／`Core`／`Viewer`／`EdgeProxy` 五個（不分大小寫）。舊名
@@ -448,12 +448,10 @@ curl -i -X POST https://既有網域/MSLine/api/line/webhook -H "Content-Type: a
 
 之後發一則真訊息，Edge 的 log 應出現 `Queued ... to outbox`。
 
-proxy 本身不回報心跳（它不認識 Core、也沒有資料庫），所以「主機狀態」分頁上沒有屬於它的
-那一列。改看 Edge 那一列的 **EdgeProxy 欄位**：`Line:OutboundVia=EdgeProxy` 時 Edge 會在每次
-心跳順帶探測一次 proxy，可達時顯示「可達」，欄位提示帶著 proxy 的行程啟動時間。
-那個啟動時間往前跳，就代表 proxy 被回收或重啟過（集區設定漏做的典型症狀）。
+「主機狀態」分頁上沒有 proxy 自己的那一列，改看 Edge 那一列的 **EdgeProxy 欄位**
+（探測機制與欄位語意見 [DEPLOYMENT-MODES.md](DEPLOYMENT-MODES.md) 的「已知限制」）。
 顯示「不可達」時檢查 Edge→proxy 的防火牆，以及 proxy 的 `EdgeProxy:AllowedClientIps`
-有沒有含 Edge 的 IP。`Line:OutboundVia` 維持 `Direct` 的拓撲不會探測，欄位固定空白。
+有沒有含 Edge 的 IP；欄位提示的行程啟動時間往前跳，就代表 proxy 被回收過（集區設定漏做的典型症狀）。
 
 ### E1d. 讓 Edge 完全不需要對外網路（LINE outbound 也走 proxy）
 
@@ -670,7 +668,7 @@ LINE redelivery 補送（轉換時段建議挑訊息量低的時候）。
 - [ ] **應用程式集區常駐設定已套用**（`Set-AppPool.ps1` 跑過）——打開檢視端設定頁的
       「主機狀態」區塊，確認這台主機的狀態燈是「正常」且「最後回報」在一分鐘內
       （心跳服務跟保留期清除、outbox 排空同樣是 `BackgroundService`，行程被 IIS 回收的話
-      心跳會第一個停，不用像過去那樣等到隔天早上翻 log 才發現）
+      心跳會第一個停）
 - [ ] 站台目錄的存取權限只開放應用程式集區帳號與管理者——`appsettings.Production.json`
       含明文機密，不該讓其他人（或其他應用程式集區）讀得到
 - [ ] 重佈演練：用你實際會用的重佈方式（不是隨便解壓一份到別的資料夾）跑一次，確認

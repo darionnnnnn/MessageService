@@ -619,4 +619,35 @@ public class GroupDeletionTests : IDisposable
         Assert.NotNull(userRule);
         Assert.True(userRule!.ApplyToAllGroups);
     }
+
+
+    /// <summary>體檢輪迴歸：刪 G1 時，清理「範圍被清空的規則」只能限縮在範圍原本含 G1 的規則。
+    /// 一條範圍只在 G2 的規則跟 G1 完全無關，不可以被連帶刪掉。</summary>
+    [Fact]
+    public async Task DeleteGroup_RuleScopedOnlyToAnotherGroup_IsUntouched()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.Groups.Add(new Group { GroupId = "G1", GroupName = "要刪的", UpdatedAt = now });
+            dbContext.Groups.Add(new Group { GroupId = "G2", GroupName = "無關的", UpdatedAt = now });
+            var onlyG2 = new ViewerRule
+            {
+                Kind = ViewerRuleKind.HideKeyword,
+                Keyword = "只在G2",
+                ApplyToAllGroups = false
+            };
+            dbContext.ViewerRules.Add(onlyG2);
+            dbContext.ViewerRuleGroups.Add(new ViewerRuleGroup { ViewerRule = onlyG2, GroupId = "G2" });
+            await Task.CompletedTask;
+        });
+
+        var response = await _fixture.Client.DeleteAsync("/api/groups/G1");
+        Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+
+        using var scope = _fixture.Factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
+        var survivor = await db.ViewerRules.Include(r => r.Groups).SingleAsync(r => r.Keyword == "只在G2");
+        Assert.Equal(["G2"], survivor.Groups.Select(g => g.GroupId));
+    }
 }

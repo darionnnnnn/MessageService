@@ -399,13 +399,11 @@ public class ProfileRefreshService(
             }
         }
 
-        foreach (var pair in _consecutiveFailures)
-        {
-            if (!_suppressUntil.ContainsKey(pair.Key))
-            {
-                ((ICollection<KeyValuePair<string, int>>)_consecutiveFailures).Remove(pair);
-            }
-        }
+        // 連續失敗計數刻意不在這裡清：RecordFailure 是「先加計數、再寫抑制」兩步，多 worker 下
+        // 另一條 worker 的清理若剛好落在兩步之間，會把剛加的計數當成「沒有對應抑制」而移除，
+        // 退避檔位被打回 10 秒——而清理只在條目超過門檻時才跑，正是 LINE 大量限流、最不該
+        // 退回 10 秒的時候。計數只在該鍵成功時歸零（SuppressSuccess），上限是曾失敗過的
+        // 群組＋成員數，跟抑制表同一個量級。
     }
 
     private static string SuppressKey(string groupId, string? userId, ProfileRefreshPhase phase) =>

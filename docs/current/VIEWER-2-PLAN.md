@@ -1,6 +1,6 @@
 # VIEWER-2 規劃：訊息合併／隱藏、規則框架統一、EdgeProxy 存活可觀測
 
-> 狀態：規劃中（2026-09-03）
+> 狀態：全案完成（2026-09-07）
 > 基準：dev@914c564（1366 綠）
 > 來源：使用者四項需求（合併 `+1`、隱藏關鍵字／使用者、規則全站／本機、EdgeProxy 心跳評估）
 > 實作方式：後端、migration、設定頁 UI 委派 **agy**（模型 `gemini-3.8-flash-high`，整輪不換）；
@@ -407,7 +407,54 @@ V1～V3。風險最高處是串流游標與 prepend 接縫，且無測試護欄�
 | C1 | Claude | 完成 | Node 15 → 27 綠 | **突變測試逼出一條缺失測試**：「至少兩則才收成一列」改壞後 26 條全綠，因為原測試走尾端結算路徑、中途結算那條分支沒人守。補「單則命中後被中斷」才抓到 |
 | C2 | Claude | 完成 | **瀏覽器實測**：連續三則收成一列、第四則不含關鍵字正確中斷、展開視窗三張卡片 grid 並排、合併列裡一則命中高亮則整列發光、搜尋跳轉焦點卡片正確標記；1488 綠、Node 27 綠 | 無 |
 
+## 體檢輪修正
+
+體檢方 Fable 5.1 對 `dev..feature/viewer-2` 全部 29 個 commit 的 diff 做三路平行稽核（全量測試重跑、
+程式碼、現行文件），逐項結果如下。體檢只修體檢抓到的問題，不擴功能。
+
+### 程式碼
+
+| # | 哪裡 | 症狀 | 修法 | 迴歸測試 |
+|---|---|---|---|---|
+| 1 | `GroupDeletionService.DeleteAsync` | 刪群組後的第二段清理「非全部群組且範圍為空的規則」沒有限縮在範圍原本含該群組的規則——任何一條範圍留白的規則（例如 API 允許建出的 `ApplyToAllGroups=false` 且 `GroupIds=[]`）會被連帶刪掉 | 先收集 `affectedRuleIds`，第二段只刪這些 id 裡範圍被清空的規則；`SettingsController` POST／PUT 加 `HasUsableScope`，「非全部群組」卻沒有任何非空白 GroupId 直接 400，從入口杜絕死規則 | `GroupDeletionTests.DeleteGroup_RuleScopedOnlyToAnotherGroup_IsUntouched`；`ViewerRulesApiTests.CreateRule_NotAllGroupsButNoGroupIds_Returns400`（null／空／空白三組）、`UpdateRule_ToNotAllGroupsWithoutGroupIds_Returns400` |
+| 2 | `DbProfileStore.ApplyGroupUpsertAsync`／`ApplyMemberUpsertAsync` | 兩階段刷新後，圖檔階段的 upsert 只帶圖不帶名稱；名稱階段之後使用者刪了群組，圖檔階段會把 `Groups`／`GroupMembers` 列建回來，變成沒有名字的殭屍列 | 列不存在且名稱為空時直接 return，不建列；下一則訊息落地會重新走完整名稱階段 | `DbProfileStoreTests.UpsertGroupAsync_PictureOnlyForMissingGroup_DoesNotCreateRow`、`UpsertMemberAsync_PictureOnlyForMissingMember_DoesNotCreateRow`，反例 `UpsertGroupAsync_NameOnlyForMissingGroup_CreatesRow` |
+| 3 | `EdgeProxyStatusProbe` | `HttpResponseMessage` 沒有 dispose | `using var response` | 既有 `EdgeProxyStatusProbeTests` 覆蓋路徑，無需新測試 |
+| 4 | `MessagesController`（8 處）、`GroupsController`（2 處） | 同一段「排除隱藏使用者」的 `Where` 子句複製了 10 份 | 收斂成 `GroupMessageQueryExtensions.ExcludeHiddenUsers`，空集合原樣回傳 | 既有 B1／B2 測試（游標契約、未讀數、預覽、搜尋）全數覆蓋 |
+| 5 | `ProfileRefreshService.CleanupExpiredEntries` | 第二個迴圈把「沒有對應抑制」的 `_consecutiveFailures` 清掉；`RecordFailure` 是「先加計數、再寫抑制」兩步，多 worker 下另一條 worker 的清理落在兩步之間會把剛加的計數移除，退避檔位被打回 10 秒——而清理只在大量限流時才跑，正是最不該退回 10 秒的時候 | 刪掉該迴圈，計數只在成功時歸零；上限是曾失敗過的群組＋成員數，與抑制表同量級。原因寫成註解 | 競態無法穩定重現，以推理為準；既有 `ProfileRefreshServiceTests` 退避檔位測試仍綠 |
+| 6 | `GroupsController` 側欄預覽回退 | 最新一則被隱藏時預覽改用前一則可見訊息，但 `LastMessageAt` 與排序仍看被隱藏那則 | **維持定案，不改**：PLAN「定案」明寫隱藏不影響群組排序與時間，避免側欄因隱藏規則跳動 | — |
+| 7 | 兩個 `AddViewerRules` migration 的 `Down` | 人員規則多群組降級為單群組時取 `MIN(GroupId)`，其餘丟失，沒有說明 | 只補註解說明這是有損還原、僅供回退舊版程式碼用 | — |
+
+突變確認：暫時還原 #1／#2 的修法，六條新測試全紅、反例綠，修回後全綠。
+
+### 文件
+
+- README：部署角色數 4→5；`Retention:CleanupTimeOfDay` 一列去除歷程敘事；本機規則補 `chat-local-rules`／
+  `chat-rule-default-store` 兩個 localStorage 鍵；搜尋補「隱藏在配額前就濾掉」；`HostHeartbeats` 補
+  `Channel`／`ProxyReachable`／`ProxyProcessStartedAt` 與手動移除入口；主機狀態頁籤補通道方向與 EdgeProxy
+  可達性；成員解析上限 400→200（與程式一致）；API 表補 host-heartbeats GET／DELETE、message-flow、
+  database-status、群組與成員頭貼六列；測試節補 Node 指令。
+- `docs/BACKLOG.md`：`GroupsController.cs:152-156` 行號引用改為方法名，避免下次改檔就失準。
+- `deploy/README.md`：`Set-AppPool.ps1` 補 EdgeProxy 部署成子 application 時要帶 `-ApplicationPath`。
+- `DEPLOYMENT-GUIDE`：三處「原本／改用後／不用像過去那樣」敘事改為現在式；E1c 的探測說明縮成一行連結指到
+  DEPLOYMENT-MODES「已知限制」，不重複解釋。
+- `DEPLOYMENT-MODES`：兩處「取代逐筆／從逐筆改成整批」改為「不是逐筆／以整批為單位」。
+- `ENCRYPTION`：「因此改成：只在」→「因此只在」。
+- `CLAUDE.md`：測試基線 1458→1488+ 並加 Node 27。
+- 定案不做：README 幾條超過 600 字的長 bullet 不拆段——拆段是排版偏好、不是錯誤，且會讓 diff 淹沒本輪實質改動。
+
+### 測試
+
+`dotnet test` **1496 綠**（體檢前 1488，淨增 8：#1 五條、#2 三條）；Node **27 綠**。
+
 ## 體檢交接
+
+- **實作模型**：Claude Opus 5（全部 29 個實作 commit 的 Co-Authored-By 可查）。
+- **體檢模型**：Claude Fable 5.1（使用者以 `/model` 切換後下收尾指令）。
+- **實作方最沒把握的地方**（體檢方優先看，但不可只看這幾處）：
+  1. `chat.js` 的合併列接續（`appendTail`／`trailingPendingCount`／`removeTrailingPendingGroup`）——尾端那組先畫再撤掉重畫，撤掉時用 `lastElementChild.remove()` 數 N 個節點，跨日或跨批次的邊界最容易錯。
+  2. `ProfileRefreshService` 多 worker 後的共用狀態（抑制表、in-flight、失敗計數、待重試）與 fire-and-forget 重試 Task。
+  3. 最後一個手改 commit `aed67a2`（`loadNewer` 游標）沒有任何獨立驗收看過。
+  4. 前端輪詢節奏（E7）只以 Node 驗算，實際計時在預覽面板驗不到。
 
 - **全量測試**：`dotnet test` **1488 綠**（基線 1366，淨增 122），零失敗零略過。
 - **前端測試**：`node --test MessageService.Web.Tests/ClientScripts/rules.test.js` **27 綠**

@@ -64,7 +64,7 @@ SQL 端的 `x => x + 1`，讀出來加一再寫回在併發下會遺失計數。
 
 ## 開發紀律（重複踩過才寫進來的）
 
-- 測試基線：**1458+ 綠**（`dotnet test`）。改完必須全綠且測試數不減。
+- 測試基線：**1496+ 綠**（`dotnet test`）＋ Node **27 綠**。改完必須全綠且測試數不減。
 - **前端純邏輯有 Node 測試**：`node --test MessageService.Web.Tests/ClientScripts/rules.test.js`
   （Node 21 的 `--test` 不接受目錄，要指到檔案）。`wwwroot/js/rules.js` 同時給瀏覽器與 Node 用，
   所以裡面不可以出現瀏覽器專屬 API，`localStorage` 一律由呼叫端注入。改動它必須同時跑這套測試。

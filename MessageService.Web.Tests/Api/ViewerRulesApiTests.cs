@@ -588,4 +588,39 @@ public class ViewerRulesApiTests : IDisposable
             }
         }
     }
+
+
+    /// <summary>體檢輪迴歸：「非全部群組」卻一個群組都沒選，是永遠不會命中的死規則，
+    /// 而且刪群組的清理會把它當成「範圍被清空」一起刪掉——入口就要擋。</summary>
+    public static TheoryData<string[]?> EmptyScopes => new() { null, new string[0], new[] { "  " } };
+
+    [Theory]
+    [MemberData(nameof(EmptyScopes))]
+    public async Task CreateRule_NotAllGroupsButNoGroupIds_Returns400(string[]? groupIds)
+    {
+        var res = await _fixture.Client.PostAsJsonAsync(
+            "/api/settings/rules",
+            new UpsertViewerRuleDto(ViewerRuleKind.HighlightKeyword, "孤兒", null, false, groupIds?.ToList()));
+
+        Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
+        var rules = await _fixture.Client.GetFromJsonAsync<List<ViewerRuleDto>>("/api/settings/rules");
+        Assert.Empty(rules!);
+    }
+
+    [Fact]
+    public async Task UpdateRule_ToNotAllGroupsWithoutGroupIds_Returns400()
+    {
+        var created = await (await _fixture.Client.PostAsJsonAsync(
+            "/api/settings/rules",
+            new UpsertViewerRuleDto(ViewerRuleKind.HighlightKeyword, "有範圍", null, false, ["G1"])))
+            .Content.ReadFromJsonAsync<ViewerRuleDto>();
+
+        var res = await _fixture.Client.PutAsJsonAsync(
+            $"/api/settings/rules/{created!.Id}",
+            new UpsertViewerRuleDto(ViewerRuleKind.HighlightKeyword, "有範圍", null, false, []));
+
+        Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
+        var rules = await _fixture.Client.GetFromJsonAsync<List<ViewerRuleDto>>("/api/settings/rules");
+        Assert.Equal(["G1"], Assert.Single(rules!).GroupIds);
+    }
 }

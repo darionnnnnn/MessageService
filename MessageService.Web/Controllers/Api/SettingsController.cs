@@ -413,6 +413,11 @@ public class SettingsController(
             }
         }
 
+        if (!HasUsableScope(dto))
+        {
+            return BadRequest("ApplyToAllGroups is false but no GroupIds were provided.");
+        }
+
         var rule = new ViewerRule
         {
             Kind = dto.Kind,
@@ -462,6 +467,11 @@ public class SettingsController(
         if (string.IsNullOrWhiteSpace(dto.Keyword))
         {
             return BadRequest("Keyword is required.");
+        }
+
+        if (!HasUsableScope(dto))
+        {
+            return BadRequest("ApplyToAllGroups is false but no GroupIds were provided.");
         }
 
         rule.Keyword = dto.Keyword.Trim();
@@ -526,6 +536,11 @@ public class SettingsController(
 
     private static bool IsUserRule(ViewerRuleKind kind) =>
         kind is ViewerRuleKind.HighlightUser or ViewerRuleKind.HideUser;
+
+    // 「非全部群組」卻一個群組都沒選的規則永遠不會命中任何訊息——是死規則，
+    // 而且刪群組時的清理會把它當成「範圍被清空」一起刪掉。在入口就擋下，不讓它被建出來
+    private static bool HasUsableScope(UpsertViewerRuleDto dto) =>
+        dto.ApplyToAllGroups || (dto.GroupIds is { } ids && ids.Any(id => !string.IsNullOrWhiteSpace(id)));
 
     private static void ApplyRuleGroupSelection(ViewerRule rule, UpsertViewerRuleDto dto)
     {

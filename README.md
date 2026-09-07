@@ -20,7 +20,7 @@ MessageService.sln
 
 **其他文件**：[docs/DEPLOYMENT-GUIDE.md](docs/DEPLOYMENT-GUIDE.md)（從零上線的部署操作手冊：IIS、SQL Server／SQLite、LINE 設定，第一次接觸本專案的人從這份開始）、
 [docs/LINE-BOT-SETUP.md](docs/LINE-BOT-SETUP.md)（建立 Bot 與串接的逐步操作、疑難排解）、
-[docs/DEPLOYMENT-MODES.md](docs/DEPLOYMENT-MODES.md)（四種部署角色：架構與能力矩陣）、
+[docs/DEPLOYMENT-MODES.md](docs/DEPLOYMENT-MODES.md)（五種部署角色：架構與能力矩陣）、
 [docs/ENCRYPTION.md](docs/ENCRYPTION.md)（應用層欄位加密：範圍、金鑰設定、搜尋限制）。
 檢視端歷次改版的設計決策理由與放棄的替代方案是修改歷程，見
 [docs/history/WEB-UI-DESIGN-NOTES.md](docs/history/WEB-UI-DESIGN-NOTES.md)。
@@ -109,7 +109,7 @@ StickerContentBackfillService（啟動時替既有貼圖訊息補出 Pending 內
 | `Ingest:ChannelProbeIntervalMinutes` | `Auto` 下推送暫停後、outbox 轉送多久放行一次當保底探測（預設 60 分）。心跳每分鐘照打且成功即恢復推送，這個週期只在心跳也不通時才有意義 |
 | `Outbox:PollIntervalSeconds` / `BatchSize` | outbox 排空節奏，預設 5／50 |
 | `Outbox:BaseRetryDelaySeconds` / `MaxRetryDelaySeconds` | 指數退避（第 N 次失敗延遲 Base×2^(N-1)，封頂 Max），預設 5／300。暫時性失敗永遠重試、沒有死信門檻——只有 `PermanentIngestException`（如 ingest API 判定 payload 格式不合）第一次遇到就直接死信 |
-| `Retention:CleanupTimeOfDay` | 每日清除時間（本地時間，預設 03:00:00）。**保留天數本身不在這裡**——已搬進檢視端設定頁（`ViewerSettings.RetentionDays`，預設 1095 天＝3 年），`RetentionCleanupService` 每次執行時讀 DB |
+| `Retention:CleanupTimeOfDay` | 每日清除時間（本地時間，預設 03:00:00）。**保留天數本身不在這裡**，讀檢視端設定頁的 `ViewerSettings.RetentionDays`（預設 1095 天＝3 年），`RetentionCleanupService` 每次執行時讀 DB |
 | `ContentDownload:MaxRetries` | 下載重試次數（預設 3） |
 | `ContentDownload:RetryDelayMilliseconds` | 重試間隔基數，逐次遞增（預設 2000） |
 | `ContentDownload:TranscodingPollSeconds` / `TranscodingMaxPolls` | 影片/語音轉檔輪詢間隔與次數上限（預設 5 秒 × 24 次） |
@@ -173,7 +173,7 @@ dotnet user-secrets set "Line:ChannelAccessToken" "<你的 access token>"
   - **高亮**（關鍵字／人員）：命中的訊息泡泡套漸層發光邊框。**判定在前端做**（前端拿到的訊息文字已解密，不受加密搜尋視窗限制）。**遮蔽先於高亮**——被遮成 `*` 的詞前端已經比對不到，兩邊關鍵字重疊時高亮不會出現，設定頁有標註此事。命中的關鍵字文字本身另外包成 `<span class="highlight-keyword">`：粗體、比同一顆泡泡的文字大 1px、標出全部出現處、不進入連結內部；多個關鍵字重疊時長的優先且不巢狀（例如同時有「緊急」與「緊急狀況」，只會標出「緊急狀況」）。一則訊息都沒命中時，DOM 與沒有這個功能時完全相同。呈現偏好見上方 localStorage 段；系統設定為減少動態效果時邊框靜止但仍發光
   - **合併**（關鍵字）：畫面順序上相鄰、同一天、都是文字訊息、且命中**同一個**關鍵字的訊息收合成一列，顯示關鍵字、累計數、前三位發言者與最後一則的時間。至少兩則才收合，只有一則維持普通訊息列；中間插進任何不符合的訊息（含貼圖與圖片）就中斷，下一則再命中時重新累計。一則訊息命中多個合併關鍵字時取最長的那個。點擊展開成並排視窗（CSS grid，一次盡量多則），卡片內文沿用一般訊息的組裝，連結與關鍵字上色都繼承。合併列**不掛 `.message-row`**，它自帶 `data-message-ids`——高亮重算、搜尋上色、Pending 內容更新都是以 `.message-row` 逐列處理且只認單一 id 的迴圈。任一成員命中高亮，整列就發光。搜尋跳轉的目標落在合併列裡時閃爍整列，點開後那張卡片會標出來
   - **隱藏**（關鍵字／人員）：命中的訊息**不顯示且不提示**——訊息視窗、側欄未讀數、側欄最後訊息預覽、搜尋結果四個出口全部排除。因為後三者都是後端算的，隱藏一律**在 API 層強制**，所以隱藏規則**只有全站版本、沒有本機版本**。使用者隱藏下推 SQL，關鍵字隱藏在記憶體比對（與遮蔽同一套語意，不受應用層加密影響）。最後一則被隱藏時側欄預覽退回前一則可見的（最多回看 20 筆），全部被隱藏就留空，但**群組仍然列出、`LastMessageAt` 與排序不變**。加入隱藏要過確認對話框；被隱藏的人訊息已不在畫面上、右鍵無處可點，**解除隱藏的唯一入口是設定頁的「訊息隱藏」分頁**
-- **全站規則與本機規則**：高亮與合併的每一條規則可選存在資料庫（全站共用，所有瀏覽器都套用）或 `localStorage`（只有這台機器這個網址生效），生效集合取兩者**聯集**。設定頁每一列標示來源並可互相複製（複製而非移動，中途失敗不會弄丟規則）。聊天頁頭貼右鍵新增人員規則時存到哪裡，由設定頁的偏好決定——選單只問範圍，每次右鍵都要多選一次會讓這個快速入口變得不快。本機規則只存 `userId` 不存名稱快照（名稱會隨顯示模式改變），顯示時即時解析。檢視端沒有登入機制，所以「本機」只能是 localStorage，這也是隱藏規則不支援本機的原因
+- **全站規則與本機規則**：高亮與合併的每一條規則可選存在資料庫（全站共用，所有瀏覽器都套用）或 `localStorage`（只有這台機器這個網址生效），生效集合取兩者**聯集**。設定頁每一列標示來源並可互相複製（複製而非移動，中途失敗不會弄丟規則）。聊天頁頭貼右鍵新增人員規則時存到哪裡，由設定頁的偏好決定——選單只問範圍，每次右鍵都要多選一次會讓這個快速入口變得不快。本機規則只存 `userId` 不存名稱快照（名稱會隨顯示模式改變），顯示時即時解析。本機規則存在 `chat-local-rules`（含結構版本號，格式不符整批忽略、單筆壞掉只略過那筆），右鍵新增的預設儲存位置存在 `chat-rule-default-store`。檢視端沒有登入機制，所以「本機」只能是 localStorage，這也是隱藏規則不支援本機的原因
 - **視窗截斷提示**：單次回應超過 `MessageWindowLimit`（500）時 API 會回 `truncated`，清單頂端插入「此區間訊息過多，僅顯示最近 500 則」。這跟 `hasMore`（還有更早的訊息）語意不同，兩者可同時出現
 - 每 3 秒輪詢新訊息與 Pending 內容的下載狀態，每 10 秒輪詢側欄群組列表（新群組/預覽/排序，歷史檢視期間依然照跑）；分頁隱藏（`document.hidden`）時皆暫停輪詢
 - 新訊息進場有淡入＋位移動效（`prefers-reduced-motion` 使用者會停用）
@@ -183,7 +183,7 @@ dotnet user-secrets set "Line:ChannelAccessToken" "<你的 access token>"
 - **頁面內全螢幕**：在對話視窗的空白處按右鍵（手機長按）可切換，訊息泡泡、頭貼、群組項目與各種按鈕輸入框上不觸發，泡泡維持瀏覽器原生選單。全螢幕時側欄與底部唯讀輸入列隱藏，標頭縮矮並換成一條橫向可捲動的群組頭貼列：未讀數疊在頭貼右上角、與側欄共用同一份判定與 99+ 截斷，目前群組有選取樣式，點擊即可切換；重繪時保留橫向捲動位置。按 Esc 也可離開，但會先讓位給快捷選單、設定視窗與搜尋面板。**不使用瀏覽器的 Fullscreen API**，純粹是頁面內的版面模式；狀態不跨重新整理記憶
 - **手機版（<768px）**：群組列表與聊天面板全螢幕切換，標頭出現「‹」返回鈕，仿 LINE 手機版導覽
 
-**設定**：聊天頁裡的寬版 modal（`modal-xl`，手機自動轉全螢幕）。上方七個頁籤：介面顯示（字體大小 px 數值設定，見上方「字級」；「對話內容使用全版面寬度」勾選框，預設不勾＝桌面 2/3）、隱私與匿名（名稱顯示四模式，含完全匿名動植物代號；別名編輯器可依群組篩選成員；台灣個資自動遮蔽四開關——身分證/手機/市話預設開啟、健保卡預設關閉（12 碼數字跟宅配貨運單號撞格式）；訊息保留天數，異動有確認對話框防手滑）、關鍵字遮蔽規則（新增/刪除，預設等長 `*` 或自訂替換字串，全部群組或指定群組）、訊息高亮（關鍵字與人員規則、儲存位置與搬移、右鍵新增的預設儲存位置、流動開關、顏色色票與強度滑桿）、訊息合併（關鍵字規則，說明比對是子字串包含）、訊息隱藏（關鍵字與人員規則，標題明寫全站生效；新增關鍵字要過確認對話框）、主機狀態（各部署主機的存活燈號／最後回報時間／outbox 積壓／加密金鑰指紋，讀 `HostHeartbeats` 表，指紋不一致時顯示警告，見下方資料表說明；另顯示全站「最後收到訊息」的時刻，見 `Monitoring:MessageSilenceWarnHours`）。多數變更即存（字體大小與對話寬度為 localStorage、不進 DB；PII 開關切換即 PUT；其餘 PUT 後顯示 toast），保留天數則需按「儲存」並過確認對話框才會寫入。資料只在**第一次**打開 modal 時才載入（`shown.bs.modal` 才打 API，不會讓聊天頁一開就多打一輪設定用的請求），成功寫入任何變更後關閉 modal 會自動重新整理目前的訊息視窗與側欄，不用手動重新整理頁面。
+**設定**：聊天頁裡的寬版 modal（`modal-xl`，手機自動轉全螢幕）。上方七個頁籤：介面顯示（字體大小 px 數值設定，見上方「字級」；「對話內容使用全版面寬度」勾選框，預設不勾＝桌面 2/3）、隱私與匿名（名稱顯示四模式，含完全匿名動植物代號；別名編輯器可依群組篩選成員；台灣個資自動遮蔽四開關——身分證/手機/市話預設開啟、健保卡預設關閉（12 碼數字跟宅配貨運單號撞格式）；訊息保留天數，異動有確認對話框防手滑）、關鍵字遮蔽規則（新增/刪除，預設等長 `*` 或自訂替換字串，全部群組或指定群組）、訊息高亮（關鍵字與人員規則、儲存位置與搬移、右鍵新增的預設儲存位置、流動開關、顏色色票與強度滑桿）、訊息合併（關鍵字規則，說明比對是子字串包含）、訊息隱藏（關鍵字與人員規則，標題明寫全站生效；新增關鍵字要過確認對話框）、主機狀態（各部署主機的存活燈號／最後回報時間／outbox 積壓／加密金鑰指紋／通道方向／EdgeProxy 可達性，讀 `HostHeartbeats` 表，指紋不一致時顯示警告，見下方資料表說明；另顯示全站「最後收到訊息」的時刻，見 `Monitoring:MessageSilenceWarnHours`）。多數變更即存（字體大小與對話寬度為 localStorage、不進 DB；PII 開關切換即 PUT；其餘 PUT 後顯示 toast），保留天數則需按「儲存」並過確認對話框才會寫入。資料只在**第一次**打開 modal 時才載入（`shown.bs.modal` 才打 API，不會讓聊天頁一開就多打一輪設定用的請求），成功寫入任何變更後關閉 modal 會自動重新整理目前的訊息視窗與側欄，不用手動重新整理頁面。
 
 **API**（都在 `MessageService.Web/Controllers/Api/`）：
 
@@ -203,6 +203,12 @@ dotnet user-secrets set "Line:ChannelAccessToken" "<你的 access token>"
 | `GET/POST/PUT/DELETE /api/settings/keywords[/{id}]` | 關鍵字遮蔽規則 CRUD |
 | `GET/POST/PUT/DELETE /api/settings/rules[/{id}]` | 檢視端規則 CRUD，五種種類共用一組端點：`HighlightKeyword`／`HighlightUser`／`MergeKeyword`／`HideKeyword`／`HideUser`。`Kind` 在 JSON 上是字串。關鍵字類必須帶 `keyword`、人員類必須帶 `userId`，否則 400。範圍是「全部群組」或逐群組勾選。人員類冪等：同種類、同 `userId`、同範圍已存在時回既有那一列（範圍以集合相等比對，「G1、G2」與「G1、G3」是不同規則）。`PUT` 只能改關鍵字與範圍——帶不同 `Kind` 或對人員類呼叫一律 400（改種類等於換一條規則，刪掉重建）。人員類的回應附依名稱顯示模式解析的名稱，匿名模式回代號且不觸發指派。寫入端點記稽核 log（種類、值、範圍、來源 IP） |
 | `GET/PUT/DELETE /api/settings/aliases[/{userId}]` | 使用者別名對照 |
+| `GET /api/settings/host-heartbeats` | 主機狀態表：角色、機器名、最後回報、燈號（伺服器端算好）、通道方向、outbox 積壓、加密金鑰指紋、EdgeProxy 探測結果 |
+| `DELETE /api/settings/host-heartbeats/{role}/{machineName}` | 手動移除退役或改名主機的那一列（前端二次確認；不做自動清除） |
+| `GET /api/settings/message-flow` | 全站最後收到訊息的時刻與 `None`／`Ok`／`Silent` 狀態（門檻見 `Monitoring:MessageSilenceWarnHours`） |
+| `GET /api/settings/database-status` | 目前資料庫 provider 與 SQLite 救援模式旗標／原因（聊天頁載入時查一次決定要不要顯示全站警示） |
+| `GET /api/groups/{groupId}/avatar` | 群組照片，四種名稱顯示模式都提供（群組識別不是個資）；ETag／304 |
+| `GET /api/groups/{groupId}/members/{userId}/avatar` | 成員頭貼，非 `Original` 模式一律 404（頭貼與 URL 都是身分線索）；ETag／304 |
 | `GET/PUT /api/settings/retention` | 訊息保留天數（1–3650，供 `RetentionCleanupService` 讀取） |
 | `GET/PUT /api/settings/pii-masking` | 台灣個資自動遮蔽四開關（身分證/手機/市話/健保卡） |
 | `GET /api/users?groupId=` | 別名編輯器用的成員清單（可選群組篩選）。**`Anonymous` 顯示模式下改回傳動植物代號而非真實姓名**（唯讀查代號，不觸發新指派）；其他三種模式仍回傳真實姓名，這是刻意保留的例外——別名編輯器本來就需要看到真實身分才能設定別名，只有完全匿名模式下連編輯器本身都不該外流真名 |
@@ -236,7 +242,7 @@ dotnet user-secrets set "Line:ChannelAccessToken" "<你的 access token>"
 
 - **內容比對**：SQL 端先用原文 `LIKE`（`EF.Functions.Like` 帶 `ESCAPE`，`%`/`_`/`\` 會被跳脫成字面）撈候選，於記憶體用 `MaskingRuleSet.MaskText` 套用後的文字**重新驗證**仍含關鍵字才算命中——被關鍵字規則遮掉的詞（如「密碼」）搜不到，摘要也只顯示遮蔽後的文字，不會洩漏原文。
 - **名稱比對**：走當下顯示模式**解析後**的名稱（`Original` 比對原名、`MaskMiddle`/`CustomAlias` 比對遮蔽後名稱或別名、`Anonymous` 比對動植物代號），符合的成員底下所有訊息都算命中（不限訊息內容本身有沒有關鍵字）。`Anonymous` 模式下只讀 `AnonymousIdentities`、**不觸發指派**——沒被指派過代號的成員姓名比對就是找不到，指派只應該發生在使用者實際開啟訊息視窗時。
-- **範圍與限制**：`groupId` 省略即搜尋全部群組；只搜文字訊息的 `Text` 欄（媒體訊息無文字可搜，檔名未經遮蔽管線、不搜）；文字命中與姓名命中**各有 50 筆獨立配額**（合併後上限 100 筆），依 `EventTimestamp` 新到舊排序，不做分頁。回應是 `MessageSearchResponseDto`（`results` ＋ `limit`），不是裸陣列。
+- **範圍與限制**：`groupId` 省略即搜尋全部群組；只搜文字訊息的 `Text` 欄（媒體訊息無文字可搜，檔名未經遮蔽管線、不搜）；文字命中與姓名命中**各有 50 筆獨立配額**（合併後上限 100 筆），依 `EventTimestamp` 新到舊排序，不做分頁。命中隱藏規則的訊息與被隱藏使用者的訊息不出現在結果中，且**在配額套用之前就被濾掉**，不佔用那 50 筆額度。回應是 `MessageSearchResponseDto`（`results` ＋ `limit`），不是裸陣列。
 - **`Text` 欄無索引、全表掃描，是已知限制**：前綴萬用字元的 `LIKE '%q%'` 用不到索引，而全文檢索索引在中文情境下取代不了它。SQLite FTS5 的預設 tokenizer（`unicode61`）把連續中日韓字元當成單一 token，中文查詢一律零命中；`trigram` tokenizer 可用，但只索引 3 字元序列，**查詢字串少於 3 個字就用不到索引**，而中文最常見的正是 2 字詞與單字姓氏。SQL Server 的 `CONTAINS` 是詞彙比對而非子字串比對，有同樣的問題。要覆蓋 2 字查詢只能自建 n-gram 索引表，代價是資料庫明顯膨脹。實測數據見 [docs/history/REVIEW-FEEDBACK-3-PLAN.md](docs/history/REVIEW-FEEDBACK-3-PLAN.md)。
 - **應用層加密啟用時，內容搜尋走另一條路**：密文沒辦法用 `LIKE` 做子字串比對，改成只在最近 `Encryption:SearchWindowDays`（預設 14、上限 90）天內的文字訊息解密後於記憶體比對，更早的訊息內容搜不到（姓名搜尋不受影響，因為姓名是另外從 `GroupMembers` 解出來比對的）。這條路徑同樣受候選筆數上限保護——少了上限的話，「撈回來逐筆解密」會變成任何人都能觸發的記憶體／CPU 消耗管道。因為候選上限套在關鍵字比對之前，實際可搜範圍是**最新 300 則文字訊息**。回應帶 `limit`（加密未啟用時為 `null`）：`windowDays` 是恆常生效的天數視窗、`candidateCapped` 只在這次真的撞到 300 則上限時才為 `true`——分成兩個欄位是因為單一布林旗標等同「只要開加密就常態顯示」，使用者兩天就學會忽略，真的被截斷時反而沒有訊號。見 [docs/ENCRYPTION.md](docs/ENCRYPTION.md)。
 - **跳轉上下文**：搜尋結果可用 `GET /api/groups/{groupId}/messages?aroundId={messageId}&days=` 取得以該訊息為錨點、前後各 `days` 天的視窗（含該訊息本身），供前端捲動並高亮；此模式回應不含 `latestId`（跳轉後屬歷史檢視，前端會暫停新訊息輪詢，不需要輪詢基準）。
@@ -348,7 +354,7 @@ dotnet user-secrets set "Line:ChannelAccessToken" "<你的 access token>"
 
 **MaskKeywords** + **MaskKeywordGroups**／**UserAliases**／**AnonymousIdentities**：檢視端寫入的顯示設定（含上面的 ViewerSettings）。`AnonymousIdentities`（GroupId+UserId 複合主鍵）是 `NameDisplayMode.Anonymous` 的代號永久指派表，跟其他幾張不同的地方是使用者不直接編輯——由 `GET /api/groups/{groupId}/messages` 第一次遇到某成員時自動指派並寫入。Web 專案實際會寫入的表不只這幾張，下面兩段的 `HostHeartbeats`（所有模式都跑）與上面的 `Groups`（保留期清除後的自癒路徑）也是。
 
-**HostHeartbeats**（`Role`+`MachineName` 複合主鍵，每台主機一列，`upsert` 不成長）：`HeartbeatService` 每 `Heartbeat:IntervalSeconds` 秒更新自己那列，記錄 `LastSeenAt`、`OutboxPending`／`OutboxOldestAgeSeconds`（只有收 webhook 的主機才有值，其餘固定 `null`）、`EncryptionKeyFingerprint`（`FieldCipher.KeyId`，未啟用加密固定 `null`）。Edge 沒有本機資料庫，靠 `POST /api/ingest/heartbeat` 端點請 Core 代寫（見 `IHeartbeatReporter` 的兩種實作）。設定頁「主機狀態」區塊純讀這張表。
+**HostHeartbeats**（`Role`+`MachineName` 複合主鍵，每台主機一列，`upsert` 不成長）：`HeartbeatService` 每 `Heartbeat:IntervalSeconds` 秒更新自己那列，記錄 `LastSeenAt`、`OutboxPending`／`OutboxOldestAgeSeconds`（只有收 webhook 的主機才有值，其餘固定 `null`）、`EncryptionKeyFingerprint`（`FieldCipher.KeyId`，未啟用加密固定 `null`）、`Channel`（這一列是 `Push` 還是 `Pull` 進來的，舊資料為 `null` 顯示未知）、`ProxyReachable`／`ProxyProcessStartedAt`（`Line:OutboundVia=EdgeProxy` 的主機每次心跳順帶探測 proxy 的可達性與其行程啟動時間，探測結果快取 60 秒；沒用 EdgeProxy 的主機固定 `null`）。Edge 沒有本機資料庫，靠 `POST /api/ingest/heartbeat` 端點請 Core 代寫（見 `IHeartbeatReporter` 的兩種實作）。設定頁「主機狀態」區塊讀這張表，並提供手動移除退役主機那一列的入口（不做自動清除）。
 
 這些表的欄位是各部署角色的主機間（以及未來其他消費端）的共用契約，異動需評估相容性。
 
@@ -420,12 +426,16 @@ NLog 輸出到 Console 與**執行檔目錄下的 `logs/messageservice-{日期}.
 
 ```bash
 dotnet test
+node --test MessageService.Web.Tests/ClientScripts/rules.test.js
 ```
+
+`wwwroot/js/rules.js`（五種檢視規則的比對與合併邏輯，瀏覽器與 Node 共用同一份）另有 Node 測試，
+改動它必須同時跑；注意事項見 [CLAUDE.md](CLAUDE.md)。
 
 只有一個測試專案 `MessageService.Web.Tests`，依收錄／檢視兩塊職責分兩段列：
 
 - **收錄相關**：webhook 事件解析（五種型別分流含 audio、過濾規則）、outbox 落地（`DirectIngestSink` 的防重送——`WebhookEventId` 唯一索引、撞鍵與暫時性儲存失敗以回查分辨〔前者當重複成功、後者拋回 outbox 重試不掉訊息〕、change tracker 不污染同批後續、各型別存檔行為、重複情境也正確回傳既有 ContentId、側欄 Groups.LastMessageId／LastMessageAt 追蹤）、outbox 批次排空（到期判斷、批次上限、指數退避與封頂、批次中途暫時性失敗整批重試、僅 `PermanentIngestException` 那一筆立即死信其餘照常、成功後依 IngestSideEffects 決定要不要入列本機佇列、每小時死信計數記錄）、outbox schema 升級（既有 outbox.db 補欄位不動既有資料、啟用 WAL、新舊 schema 皆冪等）、部署角色（能力推導單元測試＋真實 host 整合驗證：四種角色的路由閘門、Edge／Core 啟動驗證缺漏擋下、OutboundHere 與 ChannelAccessToken 的啟動驗證、ingest API 認證〔缺金鑰 404／錯金鑰 401／IP 不在白名單 403／正確金鑰經真實 DirectIngestSink 寫入並確認去重〕、content-work 與 profiles 端點的真實 HTTP 生命週期、批次端點）、`HttpIngestSink`（狀態碼分流：2xx 成功並解析回應帶出 ContentId、400 永久失敗、其餘與連線層錯誤皆可重試；批次端點 404 時自動退回逐筆模式）、`IContentWorkSource`／`IProfileStore` 兩套實作、Null 佇列（入列後 ReadAllAsync 永不產出）、`IngestSideEffects`（依 ContentId 有無決定要不要入列、Null 佇列搭配無錯誤）、**兩套 IIngestSink 落地路徑的等價性測試**（同一批 envelope 分別走 DirectIngestSink 與 HttpIngestSink→真實 Core 模式 host，斷言產生的 GroupMessages／MessageContents 完全相同，含重複送出時兩邊都回傳同一個 ContentId、批次落地路徑也逐欄位比對）、背景下載（成功/轉檔延遲重排/轉檔輪詢上限/重試耗盡/啟動接續/**週期重掃**〔間隔到期再查、間隔 0 只查一次、某輪例外不中斷〕/**多 worker 並行下載**〔gate 機制證明同時有多筆在下載〕/**轉檔中的影片不擋住排在後面的圖片**〔並發回歸測試〕/**Failed 重試視窗**〔超過 `FailedRetryWindowDays` 或 `MaxFailedRetries` 不再撿回〕）、`LineContentClient`（狀態碼分流、失敗時不洩漏連線）、`DbContentWorkSource`（SQLite 的 `zeroblob`/`SqliteBlob` 分塊寫入路徑、寫入長度與宣稱長度不符時拒絕標成 Completed）、群組/成員名稱快取（新增/過期更新/API 失敗 fallback/失敗冷卻期內不重複呼叫/缺圖判定為過期與永久失敗分流/名稱為空不覆寫/移除頭貼刪圖/背景補刷候選挑選〔群組配額、略過看不見的群組、換頭貼但舊圖仍在〕/Edge 推送失敗記冷卻/舊版 Core 缺 `profiles/stale` 端點時退為無候選/過大圖片歸永久失敗與 HttpClient 逾時歸暫時失敗/成員數抓取與回退）、保留期清除（DB 讀取保留天數、分批刪除、含 CASCADE 驗證、清除後重算 Groups 側欄指標）、`LegacySqliteBaseliner`（既有 SQLite 檔案橋接到 migrations baseline，含「橋接後 Migrate() 跟全新 Migrate() 逐欄位等價」的關鍵測試）、兩個 provider 的 migrations 一致性守門測試、Controller 整合測試（401/200/畸形 body 仍 200 但 outbox 寫入失敗回 500、webhook 經真實 outbox＋背景排空落地資料庫）、加密（`FieldCipher` 整值加解密/`ENC2:` 前綴帶 key id、keyId 不符時原樣回傳/`ENC1:` 舊格式與舊明文混讀、`ChunkedBlobCipher`/`ChunkedEncryptingStream` 分塊格式與邊界情況、`MessageDbContext` 不同 `FieldCipher` 狀態間的模型快取隔離）
 - **部署與診斷**：部署模式後綴檔判別（恰一份/衝突/與鍵不一致擋啟動/未知後綴忽略）、記憶體環形緩衝與 `/proxy-admin/errors`、`/edge-admin` 三分頁（設定表單行為不變、錯誤排查三區塊、四網域連線測試含 EdgeProxy 拓撲的 host 標示、每列的實際請求網址與解析 IP、失敗寫 log、表單 action 與轉址帶 `PathBase` 前綴）、outbound 失敗分類器（401/403/DNS/路由不可達/逾時/取消逐類）、outbound 目標 DNS 解析（TTL 快取、失敗也快取、IPv4 排前）、outbound 失敗 log 帶目標（webhook 轉發/心跳/outbox 推送帶網址，LINE 轉發另帶 IP）、空 token 守門與節流、Null 佇列首次丟棄警告、proxy 設定熱讀
-- **檢視相關**：Groups/Messages API（分頁游標、hasMore、空視窗仍回 latestId、沉寂期長於視窗仍能翻頁、遮蔽套用、視窗上限 500 筆與 `Truncated` 旗標、`aroundId` 雙段查詢〔錨點在群組最舊訊息時另一側不借用未用完額度、兩側都不足半窗不截斷〕、側欄未讀數〔依 POST body 基準計數、上限 100、缺 body 視為 0、值型別錯誤回 400〕、側欄 Groups 指標漂移回退並順手修正、`profileResolved` 旗標在四種顯示模式與圖檔待下載時的語意、成員解析端點〔形狀、上限 400、與訊息 DTO 解析一致、匿名不洩真名、未知 id 不指派代號〕、群組照片不受顯示模式閘門而成員頭貼受限、空圖檔 404、304 帶 ETag）、訊息搜尋（文字/名稱各自 50 筆配額獨立生效）、內容串流（200/206/304/416/malformed Range、無 Range 直讀、XSS 白名單 MIME 判定、RFC5987 檔名編碼、ETag 產生與 `If-None-Match` 命中）、Settings API（CRUD、群組範圍替換、單列設定被刪後補建、保留天數驗證範圍、PII 遮蔽開關讀寫）、`/api/users`（Anonymous 模式回代號不觸發新指派、其他模式回真實姓名）、`MaskingService`/`MaskingRuleSet`（含名稱遮蔽邊界情況、四種台灣個資 regex 含 CJK 緊鄰英數字元的真實場景）、IP 白名單 middleware（允許/拒絕/空白名單/CIDR，檢視端與 ingest 端各自獨立設定）、加密端到端（開啟加密後整個請求生命週期的文字與 blob 加解密、Range 請求跨分塊邊界）
+- **檢視相關**：Groups/Messages API（分頁游標、hasMore、空視窗仍回 latestId、沉寂期長於視窗仍能翻頁、遮蔽套用、視窗上限 500 筆與 `Truncated` 旗標、`aroundId` 雙段查詢〔錨點在群組最舊訊息時另一側不借用未用完額度、兩側都不足半窗不截斷〕、側欄未讀數〔依 POST body 基準計數、上限 100、缺 body 視為 0、值型別錯誤回 400〕、側欄 Groups 指標漂移回退並順手修正、`profileResolved` 旗標在四種顯示模式與圖檔待下載時的語意、成員解析端點〔形狀、上限 200、與訊息 DTO 解析一致、匿名不洩真名、未知 id 不指派代號〕、群組照片不受顯示模式閘門而成員頭貼受限、空圖檔 404、304 帶 ETag）、訊息搜尋（文字/名稱各自 50 筆配額獨立生效）、內容串流（200/206/304/416/malformed Range、無 Range 直讀、XSS 白名單 MIME 判定、RFC5987 檔名編碼、ETag 產生與 `If-None-Match` 命中）、Settings API（CRUD、群組範圍替換、單列設定被刪後補建、保留天數驗證範圍、PII 遮蔽開關讀寫）、`/api/users`（Anonymous 模式回代號不觸發新指派、其他模式回真實姓名）、`MaskingService`/`MaskingRuleSet`（含名稱遮蔽邊界情況、四種台灣個資 regex 含 CJK 緊鄰英數字元的真實場景）、IP 白名單 middleware（允許/拒絕/空白名單/CIDR，檢視端與 ingest 端各自獨立設定）、加密端到端（開啟加密後整個請求生命週期的文字與 blob 加解密、Range 請求跨分塊邊界）
 
 測試都使用 SQLite（in-memory 或暫存檔），Web 端整合測試用 `IStartupFilter` 在 TestServer 補一個固定來源 IP（TestServer 的請求沒有真正 TCP 連線，`Connection.RemoteIpAddress` 預設是 null）。

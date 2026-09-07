@@ -11,7 +11,7 @@
 - 名稱／頭貼刷新的唯一即時入列點是訊息落地（`IngestSideEffects.cs:20`），所以 bot 被加入群組後，群組名稱要等**第一則訊息**才開始抓；新成員也要等他第一次發言。
 - 落地鏈是 `IngestEnvelope`（`IngestEnvelope.cs:6`，欄位全是訊息語意：`LineMessageId`、`MessageType`、`Text`…）→ 本機 outbox → `OutboxForwarderService` → `IIngestSink`（`DirectIngestSink` 直寫 DB、`HttpIngestSink` 打 `/api/ingest/events(-batch)`）→ `IngestSideEffects`。
 - `Line:OutboundHere=false` 那側的佇列是 `NullProfileRefreshQueue`；拉取拓撲下 Core 端的刷新待辦只由落地訊息播種（`EdgePullService.cs:649-658` 的 `_pendingProfileWork`）。
-- 群組清單只列 `Groups.LastMessageId != null` 的群組（`GroupsController.cs:152-156`）。
+- 群組清單只列 `Groups.LastMessageId != null` 的群組（`GroupsController.cs` 的 `BuildGroupListAsync`）。
 
 **LINE 事件形狀（Messaging API）**
 

@@ -248,10 +248,7 @@ public class GroupsController(
                 IQueryable<GroupMessage> unreadQuery = dbContext.GroupMessages
                     .Where(m => m.GroupId == g.GroupId && m.Id > baseline);
 
-                if (hiddenUserIds.Count > 0)
-                {
-                    unreadQuery = unreadQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
-                }
+                unreadQuery = unreadQuery.ExcludeHiddenUsers(hiddenUserIds);
 
                 var candidates = await unreadQuery
                     .OrderBy(m => m.Id)
@@ -316,10 +313,7 @@ public class GroupsController(
                     IQueryable<GroupMessage> fallbackQuery = dbContext.GroupMessages
                         .Where(m => m.GroupId == g.GroupId && m.Id < lastMessage.Id);
 
-                    if (hiddenUserIds.Count > 0)
-                    {
-                        fallbackQuery = fallbackQuery.Where(m => m.UserId == null || !hiddenUserIds.Contains(m.UserId));
-                    }
+                    fallbackQuery = fallbackQuery.ExcludeHiddenUsers(hiddenUserIds);
 
                     var fallbackCandidates = await fallbackQuery
                         .OrderByDescending(m => m.Id)

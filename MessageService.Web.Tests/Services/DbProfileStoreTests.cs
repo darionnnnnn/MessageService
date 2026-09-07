@@ -1489,5 +1489,41 @@ public class DbProfileStoreTests : IDisposable
         Assert.Equal(ProfileRefreshPhase.Name, memberTask.Phase);
         Assert.Null(memberTask.PictureUrlHint);
     }
-}
 
+
+    /// <summary>體檢輪迴歸：圖檔階段的 upsert 只帶圖檔、不帶名稱。若這一列在名稱階段之後被刪掉
+    /// （使用者刪群組），不可以把它建回來變成一列沒有名字的殭屍群組。</summary>
+    [Fact]
+    public async Task UpsertGroupAsync_PictureOnlyForMissingGroup_DoesNotCreateRow()
+    {
+        var store = new DbProfileStore(_dbContext, CreateCipher(false), NullLogger<DbProfileStore>.Instance);
+        var pictureOnly = new GroupSummary("ghost", GroupName: null, "https://example.com/pic", [1, 2, 3], "image/jpeg");
+
+        await store.UpsertGroupAsync("ghost", pictureOnly, CancellationToken.None);
+
+        Assert.False(await _dbContext.Groups.AnyAsync(g => g.GroupId == "ghost"));
+        Assert.False(await _dbContext.GroupPictures.AnyAsync(p => p.GroupId == "ghost"));
+    }
+
+    [Fact]
+    public async Task UpsertMemberAsync_PictureOnlyForMissingMember_DoesNotCreateRow()
+    {
+        var store = new DbProfileStore(_dbContext, CreateCipher(false), NullLogger<DbProfileStore>.Instance);
+        var pictureOnly = new MemberProfile("u-ghost", DisplayName: null, "https://example.com/pic", [1, 2, 3], "image/jpeg");
+
+        await store.UpsertMemberAsync("g1", "u-ghost", pictureOnly, CancellationToken.None);
+
+        Assert.False(await _dbContext.GroupMembers.AnyAsync(m => m.GroupId == "g1" && m.UserId == "u-ghost"));
+    }
+
+    /// <summary>反例：名稱階段帶著名字來、列不存在，仍然要建列（那是正常的首次快取）。</summary>
+    [Fact]
+    public async Task UpsertGroupAsync_NameOnlyForMissingGroup_CreatesRow()
+    {
+        var store = new DbProfileStore(_dbContext, CreateCipher(false), NullLogger<DbProfileStore>.Instance);
+
+        await store.UpsertGroupAsync("fresh", new GroupSummary("fresh", "新群組", null), CancellationToken.None);
+
+        Assert.Equal("新群組", (await _dbContext.Groups.SingleAsync(g => g.GroupId == "fresh")).GroupName);
+    }
+}
