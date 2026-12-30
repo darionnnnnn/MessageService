@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text;
 using MessageService.Controllers;
 using MessageService.Data;
@@ -61,6 +62,8 @@ public class DeploymentModeTests : IDisposable
             // appsettings.json 的預設值（SqlServer，且 ConnectionStrings:SqlServer 是空字串）
             // 會生效——這份檔案的每個測試都用 Sqlite 暫存檔，沒有任何一個真的要測 SqlServer
             builder.UseSetting("Database:Provider", "Sqlite");
+            // Core 站台看到佇列檔存在就會把它送完——預設指到暫存位置，避免讀到開發機殘留的 Db/outbox.db
+            builder.UseSetting("ConnectionStrings:Outbox", $"Data Source={_outboxPath}");
             configure(builder);
             if (allowLocalhost)
             {
@@ -132,6 +135,47 @@ public class DeploymentModeTests : IDisposable
 
         Assert.Equal(HttpStatusCode.NotFound, homeResponse.StatusCode);
         Assert.Equal(HttpStatusCode.NotFound, groupsResponse.StatusCode);
+    }
+
+    [Fact]
+    public async Task AllInOneMode_ChannelPull_WebhookMessageIsStillPersisted()
+    {
+        // Ingest:Channel 只對 Edge 有意義：單機誤設 Pull（例如兩台併回一台時帶過來）
+        // 仍要有轉發服務，否則訊息停在本機佇列、永遠不落地
+        using var factory = CreateFactory(builder =>
+        {
+            builder.UseSetting("Deployment:Mode", "AllInOne");
+            builder.UseSetting("Ingest:Channel", "Pull");
+            builder.UseSetting("Line:ChannelSecret", "secret");
+            builder.UseSetting("Heartbeat:Enabled", "false");
+            builder.UseSetting("ConnectionStrings:Sqlite", $"Data Source={_dbPath}");
+            builder.UseSetting("ConnectionStrings:Outbox", $"Data Source={_outboxPath}");
+        });
+        using var client = factory.CreateClient();
+
+        const string body =
+            "{\"destination\":\"d\",\"events\":[{\"type\":\"message\",\"webhookEventId\":\"evt-pull\"," +
+            "\"timestamp\":1700000000000,\"source\":{\"type\":\"group\",\"groupId\":\"g1\",\"userId\":\"u1\"}," +
+            "\"message\":{\"id\":\"msg-pull\",\"type\":\"text\",\"text\":\"hi\"}}]}";
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/line/webhook")
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        };
+        request.Headers.Add("X-Line-Signature", Convert.ToBase64String(
+            HMACSHA256.HashData(Encoding.UTF8.GetBytes("secret"), Encoding.UTF8.GetBytes(body))));
+
+        var response = await client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        using var scope = factory.Services.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
+        for (var i = 0; i < 100 && !await dbContext.GroupMessages.AnyAsync(); i++)
+        {
+            await Task.Delay(100);
+        }
+
+        var message = Assert.Single(await dbContext.GroupMessages.AsNoTracking().ToListAsync());
+        Assert.Equal("msg-pull", message.LineMessageId);
     }
 
     [Theory]

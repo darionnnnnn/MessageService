@@ -83,6 +83,7 @@ public class IngestSinkEquivalenceTests : IDisposable
             builder.UseSetting("Line:OutboundHere", "false");
             builder.UseSetting("Ingest:ApiKey", ApiKey);
             builder.UseSetting("ConnectionStrings:Sqlite", $"Data Source={dbPath}");
+            builder.UseSetting("ConnectionStrings:Outbox", $"Data Source={Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "outbox.db")}");
             builder.UseSetting("Ingest:AllowedClientIps:0", "127.0.0.1");
             builder.ConfigureServices(services =>
                 services.AddSingleton<IStartupFilter>(new FakeRemoteIpStartupFilter(IPAddress.Parse("127.0.0.1"))));

@@ -147,6 +147,7 @@ public class EdgeAdminEndpointsTests : IDisposable
             {
                 builder.UseSetting("Ingest:ApiKey", "the-key");
                 builder.UseSetting("ConnectionStrings:Sqlite", $"Data Source={Path.Combine(_tempDir, "core.db")}");
+                builder.UseSetting("ConnectionStrings:Outbox", $"Data Source={Path.Combine(_tempDir, "outbox.db")}");
                 builder.UseSetting("Viewer:AllowedClientIps:0", "127.0.0.1");
             }
             else if (mode == "EdgeProxy")

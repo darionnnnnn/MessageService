@@ -42,6 +42,8 @@ public class WebAppFactoryFixture : IDisposable
             builder.UseSetting("Deployment:Mode", "Db");
             builder.UseSetting("Ingest:ApiKey", "webappfactoryfixture-unused-key");
             builder.UseSetting("Line:OutboundHere", "false");
+            // Core 站台看到佇列檔存在就會把它送完——指到暫存位置，避免讀到開發機殘留的 Db/outbox.db
+            builder.UseSetting("ConnectionStrings:Outbox", $"Data Source={Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "outbox.db")}");
             // HeartbeatService 啟動就立刻寫一筆 HostHeartbeats（見 HeartbeatOptions.Enabled
             // 說明），會跟測試自己準備的心跳資料互相污染；其他背景服務都能靠既有能力開關
             // （OutboundHere／ReceivesWebhook）在這個 fixture 的設定下自然關閉，心跳沒有

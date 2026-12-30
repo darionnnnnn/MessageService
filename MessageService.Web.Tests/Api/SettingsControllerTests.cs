@@ -808,6 +808,7 @@ public class SettingsControllerTests : IDisposable
             builder.UseEnvironment("Testing");
             builder.UseSetting("Database:Provider", "Sqlite");
             builder.UseSetting("ConnectionStrings:Sqlite", $"Data Source={dbPath}");
+            builder.UseSetting("ConnectionStrings:Outbox", $"Data Source={Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "outbox.db")}");
             builder.UseSetting("Deployment:Mode", "Db");
             builder.UseSetting("Ingest:ApiKey", "webappfactoryfixture-unused-key");
             builder.UseSetting("Line:OutboundHere", "false");

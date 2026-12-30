@@ -128,7 +128,7 @@ public static class MessageServiceCoreServiceCollectionExtensions
         // EdgeProxy 只做一件事：把 webhook 原封轉發給 Edge。下面所有註冊（資料庫、收錄、
         // 媒體下載、名稱／頭貼、心跳、輪詢器、outbox）它一項都用不到，而且**不能**讓它掉進
         // 下面那個為 Edge 寫的 else 分支——那裡會註冊 Ingest:BaseUrl 未設就會炸的具名 client，
-        // 以及相依 EdgeChannelState（只在 ReceivesWebhook 時註冊）的 HttpHeartbeatReporter，
+        // 以及相依 EdgeChannelState（只在有本機佇列時註冊）的 HttpHeartbeatReporter，
         // 兩者都會讓 EdgeProxy 站台啟動失敗。提早返回是唯一安全的做法：與其在下面六個區塊
         // 各加一個排除條件（漏一個就炸），不如在這裡一次切乾淨
         if (deploymentMode is DeploymentMode.EdgeProxy)
@@ -393,6 +393,8 @@ public static class MessageServiceCoreServiceCollectionExtensions
         // outbox 一律是 SQLite（收錄端本機緩衝，跟主資料庫 provider 無關），Migrate() 那段（見
         // MigrateMessageServiceDatabase）共用這份已解析好的連線字串
         string? outboxConnectionString = null;
+        var outboxConfiguredConnectionString =
+            builder.Configuration.GetConnectionString("Outbox") ?? "Data Source=Db/outbox.db";
 
         // 收 webhook（AllInOne／Edge）才需要的一切：簽章驗證、事件處理器、本機 outbox 與排空服務。
         // outbox 跟上面的 MessageDbContext 完全獨立——即使這台連不到主資料庫／ingest API，
@@ -402,33 +404,56 @@ public static class MessageServiceCoreServiceCollectionExtensions
             builder.Services.AddScoped<ILineSignatureValidator, LineSignatureValidator>();
             builder.Services.AddScoped<IWebhookEventHandler, WebhookEventHandler>();
 
-            outboxConnectionString = SqliteConnectionStringResolver.Resolve(
-                builder.Configuration.GetConnectionString("Outbox") ?? "Data Source=Db/outbox.db",
-                builder.Environment.ContentRootPath);
-            builder.Services.AddDbContext<OutboxDbContext>(options =>
-            {
-                options.UseSqlite(outboxConnectionString);
-                options.AddInterceptors(new SqliteBusyTimeoutInterceptor(sqliteBusyTimeoutMs));
-            });
-            builder.Services.AddSingleton<IOutboxSignal, OutboxSignal>();
-            builder.Services.AddScoped<IOutboxWriter, SqliteOutboxWriter>();
-
-            // 通道狀態：Auto 模式下推送失敗要暫停轉發、每隔一個探測週期再試（見 EdgeChannelState）
-            builder.Services.AddSingleton<EdgeChannelState>();
+            outboxConnectionString = builder.AddOutboxComponents(
+                outboxConfiguredConnectionString, sqliteBusyTimeoutMs, deploymentMode, ingestOptionsRaw.Channel);
 
             // 拉取模式的暫存區：Core 派工進來、產出的結果等 Core 取走
             builder.Services.AddSingleton<EdgeContentStaging>();
             builder.Services.AddSingleton<EdgeProfileStaging>();
-
-            // Pull 模式下 Edge 從不主動連 Core，轉發器整個不註冊——webhook 照收、寫進 outbox，
-            // 由 Core 端輪詢取走
-            if (ingestOptionsRaw.Channel is not IngestChannel.Pull)
-            {
-                builder.Services.AddHostedService<OutboxForwarderService>();
-            }
+        }
+        // 切換角色（AllInOne／Edge → Core）後本機可能還有沒送出的訊息：佇列檔存在就註冊同一組
+        // 佇列元件把它送完。這裡只看檔案在不在，不查內容；沒有檔案的 Core 不註冊，也不會建出新檔
+        else if (deploymentMode is DeploymentMode.Core
+            && File.Exists(SqliteConnectionStringResolver.ResolveDataSourcePath(
+                outboxConfiguredConnectionString, builder.Environment.ContentRootPath)))
+        {
+            outboxConnectionString = builder.AddOutboxComponents(
+                outboxConfiguredConnectionString, sqliteBusyTimeoutMs, deploymentMode, ingestOptionsRaw.Channel);
         }
 
         return new MessageServiceCoreRegistration(
             databaseStartupDecision, autoMigrate, sqliteConnectionString, outboxConnectionString, sqliteBusyTimeoutMs);
+    }
+
+    /// <summary>本機佇列（outbox）與排空它的元件，收錄端與「有殘留佇列的 Core」共用。
+    /// 回傳解析後的連線字串，給 MigrateMessageServiceDatabase 升級 schema 用。</summary>
+    private static string AddOutboxComponents(
+        this WebApplicationBuilder builder,
+        string configuredConnectionString,
+        int sqliteBusyTimeoutMs,
+        DeploymentMode deploymentMode,
+        IngestChannel channel)
+    {
+        var outboxConnectionString = SqliteConnectionStringResolver.Resolve(
+            configuredConnectionString, builder.Environment.ContentRootPath);
+        builder.Services.AddDbContext<OutboxDbContext>(options =>
+        {
+            options.UseSqlite(outboxConnectionString);
+            options.AddInterceptors(new SqliteBusyTimeoutInterceptor(sqliteBusyTimeoutMs));
+        });
+        builder.Services.AddSingleton<IOutboxSignal, OutboxSignal>();
+        builder.Services.AddScoped<IOutboxWriter, SqliteOutboxWriter>();
+
+        // 通道狀態：Auto 模式下推送失敗要暫停轉發、每隔一個探測週期再試（見 EdgeChannelState）
+        builder.Services.AddSingleton<EdgeChannelState>();
+
+        // 只有 Edge 的 Pull 模式不註冊轉發器（Edge 從不主動連 Core）：webhook 照收、寫進 outbox，
+        // 由 Core 端輪詢取走。Ingest:Channel 對其他角色沒有作用
+        if (!(deploymentMode is DeploymentMode.Edge && channel is IngestChannel.Pull))
+        {
+            builder.Services.AddHostedService<OutboxForwarderService>();
+        }
+
+        return outboxConnectionString;
     }
 }

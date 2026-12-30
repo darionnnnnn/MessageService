@@ -22,6 +22,7 @@ public class EdgePullServiceRegistrationTests : IDisposable
             builder.UseSetting("Ingest:ApiKey", "test-key");
             builder.UseSetting("ConnectionStrings:Sqlite", $"Data Source={_dbPath}");
             builder.UseSetting("Heartbeat:Enabled", "false");
+            builder.UseSetting("ConnectionStrings:Outbox", $"Data Source={Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "outbox.db")}");
             configure(builder);
         });
 

@@ -296,6 +296,7 @@ public class EdgeSettingsHotReloadTests : IDisposable
             builder.UseEnvironment("Testing");
             builder.UseSetting("Deployment:Mode", "Core");
             builder.UseSetting("ConnectionStrings:Sqlite", $"Data Source={Path.Combine(_tempDir, "core.db")}");
+            builder.UseSetting("ConnectionStrings:Outbox", $"Data Source={Path.Combine(_tempDir, "outbox.db")}");
             builder.UseSetting("Ingest:ApiKey", "core-outbound-key");
             builder.UseSetting("Ingest:EdgeBaseUrl", "https://edge-host.example");
             builder.ConfigureServices(services =>

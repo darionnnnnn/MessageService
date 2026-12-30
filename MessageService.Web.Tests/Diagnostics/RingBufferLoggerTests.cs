@@ -280,6 +280,7 @@ public class RingBufferLoggerTests : IDisposable
             builder.UseSetting("Deployment:Mode", mode);
             builder.UseSetting("Database:Provider", "Sqlite");
             builder.UseSetting("ConnectionStrings:Sqlite", $"Data Source={_dbPath}");
+            builder.UseSetting("ConnectionStrings:Outbox", $"Data Source={Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "outbox.db")}");
             builder.UseSetting("Line:OutboundHere", "false");
             builder.UseSetting("Heartbeat:Enabled", "false");
             if (mode is "AllInOne" or "Core")
