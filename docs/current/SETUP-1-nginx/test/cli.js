@@ -1,7 +1,7 @@
 // 對 nginx 樣板送 63 條請求並印出「回應 :: 後端實際收到什麼」。先跑 fake.js 與 nginx。
 // site.conf：DNS=127.0.0.1、webhook 後端=http://127.0.0.1:9101、檢視端後端=http://127.0.0.1:9102、
 // Edge IP=127.0.0.1、檢視端網段=VIEWER_IP；443 改成 PORT（443 給假上游用）。
-// 結果與 expected.txt 逐行比對。line-via-proxy.conf 不在這 63 條內。
+// 結果與 expected.txt 逐行比對（把 expected.txt 的 <VIEWER_IP> 換成實際 IP）。經 EdgeProxy 的對外請求用 cli-via-proxy.js 測。
 // 用法：VIEWER_IP=<本機另一個 IP> PORT=8446 node cli.js
 const tls=require('tls'),http=require('http');const V=process.env.VIEWER_IP,E='127.0.0.1';
 const raw=(ip,line,{h=[],body='',sni='bot.example.com',host='bot.example.com',abort}={})=>new Promise(r=>{const s=tls.connect({host:ip,localAddress:ip,port:+(process.env.PORT||8446),servername:sni||undefined,rejectUnauthorized:false},()=>{s.write(`${line} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n${h.map(x=>x+'\r\n').join('')}${body?`Content-Length: ${body.length}\r\n`:''}\r\n${body}`);if(abort)setTimeout(()=>{s.destroy();r('abort')},abort)});let n=0,f='';s.on('data',c=>{n+=c.length;if(f.length<900)f+=c.toString('latin1')});s.on('end',()=>r(done()));s.on('error',e=>r(done()||e.code));s.setTimeout(9000,()=>{s.destroy();r('timeout')});const done=()=>{const m=/^HTTP\/1\.1 (\d+)/.exec(f);const l=/\r\nlocation: ([^\r]+)/i.exec(f);return (m?m[1]:'closed')+(l?' loc='+l[1]:'')+(n>5000?' bytes='+n:'')}});

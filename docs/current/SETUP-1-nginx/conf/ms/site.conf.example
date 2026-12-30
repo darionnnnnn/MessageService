@@ -1,5 +1,5 @@
 # =====================================================================
-#  只需要改這一個檔案。
+#  只需要改這一個檔案：先複製成 site.conf 再改。更新樣板時不會蓋掉你的 site.conf。
 #  路徑一律用正斜線。位址範例使用文件保留網段，請全部換掉。
 # =====================================================================
 
@@ -7,9 +7,10 @@
 ssl_certificate     C:/ms-nginx/certs/site-chain.pem;
 ssl_certificate_key C:/ms-nginx/certs/site-key.pem;
 
-# [2] 公開 CA 清單：nginx 直接連 LINE 時用來驗證 LINE 的憑證
+# [2] CA 清單。只有下列情況需要準備這個檔案：啟用任何 LINE 對外請求，或 [4] 的後端填 https。
+#     公開 CA 清單從 curl.se 下載；後端用內部 CA 簽的憑證時，把該 CA 接在檔案後面
 proxy_ssl_trusted_certificate C:/ms-nginx/certs/ca-bundle.pem;
-#proxy_ssl_verify on;          # 下面 [4] 的後端填 https 時，把行首的 # 拿掉
+#proxy_ssl_verify on;          # [4] 的後端填 https 時，一定要拿掉行首的 #，否則不會驗證對方身分
 
 # [3] DNS 伺服器。查法：PowerShell  Get-DnsClientServerAddress -AddressFamily IPv4
 #     nginx 不讀 hosts 檔、不套用網域尾碼：下面的後端請填 IP 或完整網域名稱
@@ -21,8 +22,8 @@ resolver_timeout 5s;
 map $host $ms_webhook_backend   { default "http://192.0.2.10"; }
 #     檢視端：Viewer／Core／AllInOne，只填 scheme://主機[:port]。後端掛在子路徑時，使用者網址帶同樣的路徑
 map $host $ms_viewer_backend    { default "http://192.0.2.20"; }
-#     只有啟用 line-via-proxy.conf 時才會用到
-map $host $ms_lineproxy_backend { default "http://192.0.2.30"; }
+#     只有啟用 line-via-proxy.conf 時才會用到。帶著 LINE 的 access token，請填 https
+map $host $ms_lineproxy_backend { default "https://edgeproxy.example.internal"; }
 
 # [5] 允許使用 LINE 對外請求的 Edge IP（填 nginx 實際看到的來源 IP）
 geo $ms_from_edge {
@@ -31,6 +32,9 @@ geo $ms_from_edge {
 }
 
 # [6] 允許使用檢視端的網段。監控主機要打 /healthz 也放這裡
+#     啟用 viewer.conf 之前，先用手機行動網路打一次 https://網域/healthz（會回 403），
+#     看 logs/access-日期.log 第一欄是不是手機的公網 IP。若是路由器的內網 IP，代表來源被改寫，
+#     不可啟用 viewer.conf，否則外網任何人都進得來
 geo $ms_from_viewer {
     default      0;
     192.0.2.0/24 1;
