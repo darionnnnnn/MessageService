@@ -61,8 +61,9 @@ public class SqlServerIntegrationTests : IDisposable
         var identityRemoval = migrations.FindIndex(m => m.EndsWith("_ViewerSettingsFixedSingletonId", StringComparison.Ordinal));
 
         await migrator.MigrateAsync(migrations[identityRemoval - 1]);
-        await dbContext.Database.ExecuteSqlRawAsync(
-            "INSERT INTO ViewerSettings (NameDisplayMode) VALUES (N'CustomAlias')");
+        // 那一列由前一個 migration 自己種下，這裡改成非預設值，才看得出內容有沒有被保留
+        Assert.Equal(1, await dbContext.Database.ExecuteSqlRawAsync(
+            "UPDATE ViewerSettings SET NameDisplayMode = N'CustomAlias'"));
 
         await migrator.MigrateAsync();
 
@@ -177,7 +178,7 @@ public class SqlServerIntegrationTests : IDisposable
             {"destination":"d","events":[{
                 "type":"message",
                 "webhookEventId":"{{webhookEventId}}",
-                "timestamp":1700000000000,
+                "timestamp":{{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}},
                 "source":{"type":"group","groupId":"{{GroupId}}","userId":"U-SQLSERVER"},
                 "message":{"id":"{{messageId}}","type":"text","text":"{{text}}"}
             }]}
