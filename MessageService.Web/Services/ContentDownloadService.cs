@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net;
 using MessageService.Options;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -231,6 +232,14 @@ public class ContentDownloadService(
             {
                 throw;
             }
+            // 貼圖走 CDN，不套用這條規則
+            catch (Exception ex) when (item.MessageType != "sticker" && IsGone(ex))
+            {
+                logger.LogWarning(ex, "LINE content is gone (410) for message {LineMessageId}, marking content {MessageContentId} as Failed without retrying",
+                    item.LineMessageId, messageContentId);
+                await workSource.FailAsync(messageContentId, _ownerId, cancellationToken);
+                return;
+            }
             catch (Exception ex)
             {
                 lastException = ex;
@@ -277,6 +286,10 @@ public class ContentDownloadService(
         }
     }
 
+    /// <summary>410 代表內容已在 LINE 端失效（例如訊息被收回），重試不會有結果。只認 410：
+    /// nginx 與 EdgeProxy 自己不會產生它，404 則可能只是代理網址設錯。</summary>
+    private static bool IsGone(Exception ex) => ex is HttpRequestException { StatusCode: HttpStatusCode.Gone };
+
     private enum TranscodingCheckOutcome
     {
         Succeeded,
@@ -289,7 +302,20 @@ public class ContentDownloadService(
     private async Task<TranscodingCheckOutcome> CheckTranscodingAsync(
         ILineContentClient contentClient, long messageContentId, string lineMessageId, CancellationToken cancellationToken)
     {
-        var status = await contentClient.GetTranscodingStatusAsync(lineMessageId, cancellationToken);
+        TranscodingStatus status;
+        try
+        {
+            status = await contentClient.GetTranscodingStatusAsync(lineMessageId, cancellationToken);
+        }
+        // 其他錯誤照舊往外拋：內容維持待下載、不計失敗次數，下次重掃再查
+        catch (Exception ex) when (IsGone(ex))
+        {
+            logger.LogWarning(ex,
+                "LINE content is gone (410) for message {LineMessageId}, marking content {MessageContentId} as Failed",
+                lineMessageId, messageContentId);
+            return TranscodingCheckOutcome.Failed;
+        }
+
         switch (status)
         {
             case TranscodingStatus.Succeeded:

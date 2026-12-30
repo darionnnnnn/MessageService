@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 
@@ -29,6 +30,11 @@ public class LineContentClient : ILineContentClient
         try
         {
             response.EnsureSuccessStatusCode();
+            // 202 代表內容尚未備妥，回應內文不是媒體本身，當成還沒拿到交給呼叫端重試
+            if (response.StatusCode == HttpStatusCode.Accepted)
+            {
+                throw new HttpRequestException("LINE 內容尚未備妥（202）", inner: null, response.StatusCode);
+            }
 
             var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
             var contentType = response.Content.Headers.ContentType?.MediaType;

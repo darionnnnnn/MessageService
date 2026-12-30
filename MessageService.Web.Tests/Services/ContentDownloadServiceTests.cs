@@ -1,3 +1,4 @@
+using System.Net;
 using MessageService.Data;
 using MessageService.Data.Crypto;
 using MessageService.Models;
@@ -248,6 +249,77 @@ public class ContentDownloadServiceTests : IDisposable
         var content = await ReloadContentAsync(contentId);
         Assert.Equal(DownloadStatus.Failed, content.DownloadStatus);
         Assert.Equal(3, _contentClient.ContentCalls.Count);
+    }
+
+    private static HttpRequestException LineStatus(HttpStatusCode statusCode) =>
+        new("LINE error", inner: null, statusCode);
+
+    [Theory]
+    [InlineData("video")]
+    [InlineData("audio")]
+    public async Task ProcessAsync_TranscodingCheckReturns410_MarksFailed(string messageType)
+    {
+        var contentId = await SeedPendingContentAsync(messageType);
+        _contentClient.OnGetTranscodingStatus = _ => throw LineStatus(HttpStatusCode.Gone);
+
+        var service = CreateServiceWithQueue(out var queue);
+        await service.ProcessAsync(contentId, CancellationToken.None);
+
+        var content = await ReloadContentAsync(contentId);
+        Assert.Equal(DownloadStatus.Failed, content.DownloadStatus);
+        Assert.Equal(1, content.FailedAttempts);
+        Assert.Empty(_contentClient.ContentCalls);
+        Assert.Empty(queue.EnqueuedDelayed);
+    }
+
+    [Fact]
+    public async Task ProcessAsync_DownloadReturns410_RequestsExactlyOnce_AndMarksFailed()
+    {
+        var contentId = await SeedPendingContentAsync("image");
+        _contentClient.OnGetContent = _ => throw LineStatus(HttpStatusCode.Gone);
+
+        var service = CreateService();
+        await service.ProcessAsync(contentId, CancellationToken.None);
+
+        var content = await ReloadContentAsync(contentId);
+        Assert.Equal(DownloadStatus.Failed, content.DownloadStatus);
+        Assert.Single(_contentClient.ContentCalls);
+    }
+
+    [Fact]
+    public async Task ProcessAsync_TranscodingCheckReturns401_StaysPending_ThenDownloadsAfterTokenFixed()
+    {
+        var contentId = await SeedPendingContentAsync("video");
+        _contentClient.OnGetTranscodingStatus = _ => throw LineStatus(HttpStatusCode.Unauthorized);
+        var service = CreateService();
+
+        // worker 迴圈會接住這個例外並記 log；內容維持待下載、不計失敗次數
+        await Assert.ThrowsAsync<HttpRequestException>(() => service.ProcessAsync(contentId, CancellationToken.None));
+        var pending = await ReloadContentAsync(contentId);
+        Assert.Equal(DownloadStatus.Pending, pending.DownloadStatus);
+        Assert.Equal(0, pending.FailedAttempts);
+
+        _contentClient.OnGetTranscodingStatus = _ => Task.FromResult(TranscodingStatus.Succeeded);
+        await service.ProcessAsync(contentId, CancellationToken.None);
+
+        Assert.Equal(DownloadStatus.Completed, (await ReloadContentAsync(contentId)).DownloadStatus);
+    }
+
+    [Theory]
+    [InlineData("image", HttpStatusCode.NotFound)]
+    [InlineData("image", HttpStatusCode.InternalServerError)]
+    [InlineData("sticker", HttpStatusCode.Gone)] // 貼圖不套用 410 的提早停止
+    public async Task ProcessAsync_OtherDownloadErrors_StillRetryThreeTimes(string messageType, HttpStatusCode statusCode)
+    {
+        var contentId = await SeedPendingContentAsync(messageType, stickerId: "123456");
+        _contentClient.OnGetContent = _ => throw LineStatus(statusCode);
+        _contentClient.OnGetSticker = _ => throw LineStatus(statusCode);
+
+        var service = CreateService();
+        await service.ProcessAsync(contentId, CancellationToken.None);
+
+        Assert.Equal(DownloadStatus.Failed, (await ReloadContentAsync(contentId)).DownloadStatus);
+        Assert.Equal(3, _contentClient.ContentCalls.Count + _contentClient.StickerCalls.Count);
     }
 
     [Fact]

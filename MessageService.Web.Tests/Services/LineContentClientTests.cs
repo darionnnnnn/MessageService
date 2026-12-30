@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using MessageService.Options;
 using MessageService.Services;
 using MessageService.Tests.TestSupport;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -26,7 +27,7 @@ public class LineContentClientTests
         return new LineContentClient(factory);
     }
 
-    private static IOptions<LineOptions> OptionsFactoryCreate(LineOptions options) =>
+    private static IOptions<T> OptionsFactoryCreate<T>(T options) where T : class =>
         Microsoft.Extensions.Options.Options.Create(options);
 
     [Fact]
@@ -78,6 +79,48 @@ public class LineContentClientTests
         var client = CreateClient(_ => new HttpResponseMessage(HttpStatusCode.NotFound), out _);
 
         await Assert.ThrowsAsync<HttpRequestException>(() => client.GetContentAsync("msg-1", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task GetContentAsync_Accepted202_Throws_InsteadOfReturningBody()
+    {
+        // 202 表示內容尚未備妥，回應內文不是媒體本身
+        var client = CreateClient(_ => new HttpResponseMessage(HttpStatusCode.Accepted)
+        {
+            Content = new StringContent("not ready")
+        }, out _);
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetContentAsync("msg-1", CancellationToken.None));
+
+        Assert.Equal(HttpStatusCode.Accepted, ex.StatusCode);
+    }
+
+    [Fact]
+    public async Task Download_Accepted202_WritesNothing_AndRetries()
+    {
+        var requests = 0;
+        var client = CreateClient(_ =>
+        {
+            requests++;
+            return new HttpResponseMessage(HttpStatusCode.Accepted) { Content = new StringContent("not ready") };
+        }, out _);
+        var workSource = new FakeContentWorkSource();
+        workSource.Items[1] = new ContentWorkItem(1, "msg-1", "image");
+        var services = new ServiceCollection();
+        services.AddSingleton<IContentWorkSource>(workSource);
+        services.AddSingleton<ILineContentClient>(client);
+        await using var provider = services.BuildServiceProvider();
+        var service = new ContentDownloadService(
+            new FakeContentDownloadQueue(),
+            provider.GetRequiredService<IServiceScopeFactory>(),
+            OptionsFactoryCreate(new ContentDownloadOptions { MaxRetries = 3, RetryDelayMilliseconds = 0 }),
+            NullLogger<ContentDownloadService>.Instance);
+
+        await service.ProcessAsync(1, CancellationToken.None);
+
+        Assert.Empty(workSource.Completed);
+        Assert.Equal(3, requests);
+        Assert.Single(workSource.Failed);
     }
 
     [Fact]
