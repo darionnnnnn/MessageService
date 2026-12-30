@@ -1,0 +1,261 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
+using MessageService.Data;
+using MessageService.Models;
+using MessageService.Tests.TestSupport;
+using MessageService.Web.Dtos;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Data.SqlClient;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace MessageService.Web.Tests.SqlServer;
+
+/// <summary>真 SQL Server 上的端到端行為。其他測試全部跑在 SQLite 上，provider 差異（migration 指令、
+/// 權限、型別）只有這裡抓得到——凡是規劃裡環境標 CI 的案例都要寫在這個類別，CI 只跑這一個。
+/// 每個案例用自己的資料庫，結束時刪除。</summary>
+public class SqlServerIntegrationTests : IDisposable
+{
+    private const string ChannelSecret = "sqlserver-integration-secret";
+    private const string GroupId = "G-SQLSERVER";
+
+    private readonly string _databaseName = $"MessageServiceTest_{Guid.NewGuid():N}";
+    private readonly string _tempDirectory =
+        Directory.CreateTempSubdirectory("messageservice-sqlserver-test-").FullName;
+    private readonly List<string> _logins = [];
+
+    private string ConnectionString => WithDatabase(_databaseName);
+
+    [SqlServerFact]
+    public async Task EmptyDatabase_AllInOne_MigratesAndStoresWebhookMessage()
+    {
+        using var factory = CreateAllInOne();
+        using var client = factory.CreateClient();
+
+        await SendTextMessageAsync(client, "evt-1", "m-1", "第一則訊息");
+        await WaitForMessageAsync("evt-1");
+
+        // 救援模式會讓以上全部成功但寫進本機 SQLite，所以這個斷言不能省
+        var status = await client.GetFromJsonAsync<DatabaseStatusDto>("/api/settings/database-status");
+        Assert.False(status!.SqliteFallbackActive, status.SqliteFallbackReason);
+        Assert.Equal("SqlServer", status.EffectiveProvider);
+
+        await using var dbContext = CreateDbContext();
+        Assert.Equal(
+            dbContext.Database.GetMigrations(),
+            await dbContext.Database.GetAppliedMigrationsAsync());
+    }
+
+    [SqlServerFact]
+    public async Task ExistingSettingsRow_SurvivesIdentityRemoval()
+    {
+        await using var dbContext = CreateDbContext();
+        var migrator = dbContext.GetService<IMigrator>();
+        var migrations = dbContext.Database.GetMigrations().ToList();
+        var identityRemoval = migrations.FindIndex(m => m.EndsWith("_ViewerSettingsFixedSingletonId", StringComparison.Ordinal));
+
+        await migrator.MigrateAsync(migrations[identityRemoval - 1]);
+        await dbContext.Database.ExecuteSqlRawAsync(
+            "INSERT INTO ViewerSettings (NameDisplayMode) VALUES (N'CustomAlias')");
+
+        await migrator.MigrateAsync();
+
+        var settings = Assert.Single(await dbContext.ViewerSettings.AsNoTracking().ToListAsync());
+        Assert.Equal(ViewerSettings.SingletonId, settings.Id);
+        Assert.Equal(NameDisplayMode.CustomAlias, settings.NameDisplayMode);
+    }
+
+    [SqlServerFact]
+    public async Task MigrateDownThenUp_BothSucceed()
+    {
+        await using var dbContext = CreateDbContext();
+        var migrator = dbContext.GetService<IMigrator>();
+
+        await migrator.MigrateAsync();
+        await migrator.MigrateAsync(Migration.InitialDatabase);
+        Assert.Empty(await dbContext.Database.GetAppliedMigrationsAsync());
+
+        await migrator.MigrateAsync();
+        Assert.Empty(await dbContext.Database.GetPendingMigrationsAsync());
+    }
+
+    [SqlServerFact]
+    public Task SeparateViewer_WithReaderWriterRolesOnly_CanReadAndManage() =>
+        VerifySeparateViewerAsync(encryptionKey: null);
+
+    [SqlServerFact]
+    public Task SeparateViewer_WithEncryption_ReadsPlaintext() =>
+        VerifySeparateViewerAsync(Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)));
+
+    private async Task VerifySeparateViewerAsync(string? encryptionKey)
+    {
+        using var allInOne = CreateAllInOne(encryptionKey);
+        using var allInOneClient = allInOne.CreateClient();
+        await SendTextMessageAsync(allInOneClient, "evt-viewer", "m-viewer", "給檢視端看的訊息");
+        await WaitForMessageAsync("evt-viewer");
+
+        // 先確認加密真的有作用，否則「檢視端看到明文」證明不了金鑰有對上
+        await using (var raw = CreateDbContext())
+        {
+            var storedText = await raw.Database.SqlQueryRaw<string>("SELECT Text AS Value FROM GroupMessages").SingleAsync();
+            Assert.Equal(encryptionKey is not null, storedText != "給檢視端看的訊息");
+        }
+
+        // 跟 deploy/appsettings.Production.Viewer.json 註解寫的一樣：只給讀寫兩個角色，沒有 DDL 權限
+        var viewerConnectionString = await CreateReaderWriterLoginAsync();
+        using var viewer = CreateHost(builder =>
+        {
+            builder.UseSetting("Deployment:Mode", "Viewer");
+            builder.UseSetting("Database:AutoMigrate", "false");
+            builder.UseSetting("ConnectionStrings:SqlServer", viewerConnectionString);
+            UseEncryption(builder, encryptionKey);
+        });
+        using var viewerClient = viewer.CreateClient();
+
+        var page = await viewerClient.GetFromJsonAsync<MessagesPageDto>($"/api/groups/{GroupId}/messages");
+        Assert.Equal("給檢視端看的訊息", Assert.Single(page!.Messages).Text);
+
+        var created = await viewerClient.PostAsJsonAsync(
+            "/api/settings/rules",
+            new { Kind = "HighlightKeyword", Keyword = "訊息", ApplyToAllGroups = false, GroupIds = new[] { GroupId } });
+        Assert.Equal(HttpStatusCode.OK, created.StatusCode);
+
+        // 拿掉 Viewer 時改由原機檢視：原機一直看得到同一份資料
+        var pageOnAllInOne = await allInOneClient.GetFromJsonAsync<MessagesPageDto>($"/api/groups/{GroupId}/messages");
+        Assert.Equal("給檢視端看的訊息", Assert.Single(pageOnAllInOne!.Messages).Text);
+
+        var deleted = await viewerClient.DeleteAsync($"/api/groups/{GroupId}");
+        Assert.Equal(HttpStatusCode.OK, deleted.StatusCode);
+        await using var dbContext = CreateDbContext();
+        Assert.Empty(await dbContext.GroupMessages.ToListAsync());
+    }
+
+    private WebApplicationFactory<Program> CreateAllInOne(string? encryptionKey = null) =>
+        CreateHost(builder =>
+        {
+            builder.UseSetting("Deployment:Mode", "AllInOne");
+            builder.UseSetting("Line:ChannelSecret", ChannelSecret);
+            builder.UseSetting("Line:OutboundHere", "false");
+            builder.UseSetting("ConnectionStrings:SqlServer", ConnectionString);
+            builder.UseSetting("ConnectionStrings:Sqlite", $"Data Source={Path.Combine(_tempDirectory, "fallback.db")}");
+            builder.UseSetting("ConnectionStrings:Outbox", $"Data Source={Path.Combine(_tempDirectory, "outbox.db")}");
+            UseEncryption(builder, encryptionKey);
+        });
+
+    private static WebApplicationFactory<Program> CreateHost(Action<IWebHostBuilder> configure) =>
+        new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment("Testing");
+            builder.UseSetting("Database:Provider", "SqlServer");
+            builder.UseSetting("Heartbeat:Enabled", "false");
+            builder.UseSetting("Viewer:AllowedClientIps:0", "127.0.0.1");
+            configure(builder);
+            builder.ConfigureServices(services =>
+                services.AddSingleton<IStartupFilter>(new FakeRemoteIpStartupFilter(IPAddress.Loopback)));
+        });
+
+    private static void UseEncryption(IWebHostBuilder builder, string? key)
+    {
+        if (key is null)
+        {
+            return;
+        }
+
+        builder.UseSetting("Encryption:Enabled", "true");
+        builder.UseSetting("Encryption:Key", key);
+    }
+
+    private static async Task SendTextMessageAsync(HttpClient client, string webhookEventId, string messageId, string text)
+    {
+        var body = $$"""
+            {"destination":"d","events":[{
+                "type":"message",
+                "webhookEventId":"{{webhookEventId}}",
+                "timestamp":1700000000000,
+                "source":{"type":"group","groupId":"{{GroupId}}","userId":"U-SQLSERVER"},
+                "message":{"id":"{{messageId}}","type":"text","text":"{{text}}"}
+            }]}
+            """;
+        var signature = Convert.ToBase64String(
+            HMACSHA256.HashData(Encoding.UTF8.GetBytes(ChannelSecret), Encoding.UTF8.GetBytes(body)));
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/line/webhook")
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        };
+        request.Headers.Add("X-Line-Signature", signature);
+
+        var response = await client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    private async Task WaitForMessageAsync(string webhookEventId)
+    {
+        await using var dbContext = CreateDbContext();
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        while (!await dbContext.GroupMessages.AnyAsync(m => m.WebhookEventId == webhookEventId))
+        {
+            Assert.True(DateTime.UtcNow < deadline, $"等不到 {webhookEventId} 寫入 SQL Server。");
+            await Task.Delay(100);
+        }
+    }
+
+    private async Task<string> CreateReaderWriterLoginAsync()
+    {
+        var login = $"viewer_{Guid.NewGuid():N}";
+        var password = $"Aa1!{Guid.NewGuid():N}";
+        await ExecuteAsync(WithDatabase("master"), $"CREATE LOGIN [{login}] WITH PASSWORD = '{password}'");
+        _logins.Add(login);
+        await ExecuteAsync(ConnectionString,
+            $"CREATE USER [{login}] FOR LOGIN [{login}]; " +
+            $"ALTER ROLE db_datareader ADD MEMBER [{login}]; ALTER ROLE db_datawriter ADD MEMBER [{login}];");
+
+        return new SqlConnectionStringBuilder(ConnectionString)
+        {
+            IntegratedSecurity = false,
+            UserID = login,
+            Password = password
+        }.ConnectionString;
+    }
+
+    private SqlServerMessageDbContext CreateDbContext() =>
+        new(new DbContextOptionsBuilder<SqlServerMessageDbContext>().UseSqlServer(ConnectionString).Options);
+
+    private static string WithDatabase(string database) =>
+        new SqlConnectionStringBuilder(SqlServerFactAttribute.ServerConnectionString) { InitialCatalog = database }
+            .ConnectionString;
+
+    private static async Task ExecuteAsync(string connectionString, string sql)
+    {
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new SqlCommand(sql, connection);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    public void Dispose()
+    {
+        // 案例被略過時 xunit 仍會建立並釋放這個類別，沒有連線字串就只清暫存資料夾
+        if (SqlServerFactAttribute.ServerConnectionString is not null)
+        {
+            SqlConnection.ClearAllPools();
+            using (var dbContext = CreateDbContext())
+            {
+                dbContext.Database.EnsureDeleted();
+            }
+
+            foreach (var login in _logins)
+            {
+                ExecuteAsync(WithDatabase("master"), $"DROP LOGIN [{login}]").GetAwaiter().GetResult();
+            }
+        }
+
+        SqliteConnection.ClearAllPools();
+        Directory.Delete(_tempDirectory, recursive: true);
+    }
+}

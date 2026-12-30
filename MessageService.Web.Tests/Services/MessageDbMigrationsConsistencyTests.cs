@@ -1,5 +1,7 @@
 using MessageService.Data;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 
 namespace MessageService.Tests.Services;
 
@@ -23,11 +25,39 @@ public class MessageDbMigrationsConsistencyTests
     [Fact]
     public void SqlServer_Migrations_HaveNoPendingModelChanges()
     {
-        var options = new DbContextOptionsBuilder<SqlServerMessageDbContext>()
-            .UseSqlServer("Server=(local);Database=consistency-check-only;Trusted_Connection=True;TrustServerCertificate=True;")
-            .Options;
-        using var dbContext = new SqlServerMessageDbContext(options);
+        using var dbContext = CreateSqlServerContext();
 
         Assert.False(dbContext.Database.HasPendingModelChanges());
     }
+
+    /// <summary>模型比對全綠不代表 migration 跑得動：EF 對某些操作（例如改變 IDENTITY）會在產生指令時
+    /// 才拒絕，全新的 SQL Server 資料庫就建不起來。逐一產生升級與降版指令不需要連線，本機就抓得到。</summary>
+    [Theory]
+    [MemberData(nameof(SqlServerMigrationSteps))]
+    public void SqlServer_EachMigration_GeneratesUpAndDownScripts(string previous, string current)
+    {
+        using var dbContext = CreateSqlServerContext();
+        var migrator = dbContext.GetService<IMigrator>();
+
+        Assert.NotEmpty(migrator.GenerateScript(previous, current));
+        Assert.NotEmpty(migrator.GenerateScript(current, previous));
+    }
+
+    public static TheoryData<string, string> SqlServerMigrationSteps()
+    {
+        using var dbContext = CreateSqlServerContext();
+        var steps = new TheoryData<string, string>();
+        var previous = Migration.InitialDatabase;
+        foreach (var migration in dbContext.Database.GetMigrations())
+        {
+            steps.Add(previous, migration);
+            previous = migration;
+        }
+        return steps;
+    }
+
+    private static SqlServerMessageDbContext CreateSqlServerContext() =>
+        new(new DbContextOptionsBuilder<SqlServerMessageDbContext>()
+            .UseSqlServer("Server=(local);Database=consistency-check-only;Trusted_Connection=True;TrustServerCertificate=True;")
+            .Options);
 }

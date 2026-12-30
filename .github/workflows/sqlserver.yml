@@ -1,0 +1,49 @@
+# 真 SQL Server 上的整合測試。其他測試都跑在 SQLite，provider 差異只有這裡抓得到。
+# 用 Windows 主機內建的 LocalDB：不需要密碼，也不必下載資料庫映像。
+name: SQL Server 整合測試
+
+on:
+  push:
+    paths:
+      - '.github/workflows/sqlserver.yml'
+      - 'MessageService.Data/**'
+      - 'MessageService.Web/Outbox/**'
+      - 'MessageService.Web/Services/**'
+      - 'MessageService.Web/Startup/**'
+      - 'MessageService.Web/Controllers/**'
+      - 'MessageService.Web.Tests/SqlServer/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sqlserver-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      MESSAGESERVICE_TEST_SQLSERVER: 'Server=(localdb)\MSSQLLocalDB;Integrated Security=True;TrustServerCertificate=True'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: 啟動 LocalDB
+        shell: pwsh
+        run: |
+          sqllocaldb start MSSQLLocalDB
+          sqllocaldb info MSSQLLocalDB
+      - name: 執行 SQL Server 測試
+        shell: pwsh
+        run: |
+          dotnet test MessageService.Web.Tests --filter "FullyQualifiedName~SqlServerIntegrationTests" --logger "trx;LogFileName=sqlserver.trx" --results-directory TestResults
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 篩選詞打錯或環境變數沒帶到時，dotnet test 一樣回報成功，所以要確認真的有案例跑過、沒有被略過
+          [xml]$trx = Get-Content TestResults/sqlserver.trx
+          $c = $trx.TestRun.ResultSummary.Counters
+          "通過 $($c.passed)／總計 $($c.total)"
+          if ([int]$c.passed -eq 0 -or $c.passed -ne $c.total) { throw '有案例沒有執行' }
