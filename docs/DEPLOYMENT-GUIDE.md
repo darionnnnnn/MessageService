@@ -9,28 +9,30 @@
 
 **只有一個可發佈專案（`MessageService.Web`），只需要 `dotnet publish` 一次**——不管部署成
 一台還是拆成兩三台，成品完全一樣，差別只在每台主機的站台設定檔內容（檔名帶部署角色後綴，
-見 [Part C](#partc設定站台目錄下的站台設定檔)）。
+見 [Part C](#part-c設定站台目錄下的站台設定檔)）。
 
 ---
 
-## 最快路徑：單機部署（AllInOne）5 步驟
+## 最快路徑：單機部署（AllInOne）
 
 多數情況（單一 Windows Server、SQLite 就夠、不需要跨主機拆機）走這條路就好，不用讀完整份
 文件：
 
-1. `dotnet publish MessageService.Web -c Release -o C:\Deploy\MessageService`
-2. 複製 `deploy/appsettings.Production.AllInOne.json` 到站台目錄，**檔名原樣保留**
+1. 先完成 [Part A](#part-aline-bot-建立與金鑰)：建立 Bot、取得兩把金鑰，並**允許 Bot 加入群組**
+2. `dotnet publish MessageService.Web -c Release -o C:\Deploy\MessageService`
+3. 複製 `deploy/appsettings.Production.AllInOne.json` 到站台目錄，**檔名原樣保留**
    （檔名後綴就是這台的部署角色）
-3. 填三個值：`Line:ChannelSecret`、`Line:ChannelAccessToken`、`Viewer:AllowedClientIps`
-4. IIS 建站台（應用程式集區選「沒有 Managed Code」）指到該目錄，跑
+4. 填三個值：`Line:ChannelSecret`、`Line:ChannelAccessToken`、`Viewer:AllowedClientIps`
+5. IIS 建站台（應用程式集區選「沒有 Managed Code」）指到該目錄，跑
    `deploy\Set-AppPool.ps1 -AppPoolName "你的集區名稱" -SiteName "你的網站名稱"`
-5. LINE Developers Console 的 Webhook URL 填 `https://你的網域/api/line/webhook`，按
-   **Verify**
+6. LINE Developers Console 的 Webhook URL 填 `https://你的網域/api/line/webhook`，按
+   **Verify**，成功後開啟 **Use webhook** 與 **Webhook redelivery**
+7. 把 Bot 邀進群組，在群組發一則文字，開 `https://你的網域/` 確認看得到
 
 資料庫、資料表、索引都會在第一次啟動時自動建好，不用先做任何準備；SQLite 資料庫檔案預設
 放在站台目錄下的 `Db\` 資料夾，也是自動建立。
 
-拆機（兩台／三台）、SQL Server、加密請繼續往下讀完整流程；上面 5 步驟只是把 Part B～F
+拆機（兩台／三台）、SQL Server、加密請繼續往下讀完整流程；上面的步驟只是把 Part A～F
 的預設路徑濃縮起來，遇到問題或想確認細節時對應章節都還在。
 
 ---
@@ -71,18 +73,16 @@
 不管哪種拓撲都要做，先做這步。完整教學（含疑難排解）見
 [LINE-BOT-SETUP.md](LINE-BOT-SETUP.md)，這裡只列必要動作：
 
-1. [LINE Developers Console](https://developers.line.biz/console/) 建立 Provider → 建立 Messaging API Channel
-2. **Messaging API** 分頁開啟 **Allow bot to join group chats**（**必做**，不開完全收不到群組訊息）
+1. 建立 LINE 官方帳號 → 在 [OA Manager](https://manager.line.biz/) 啟用 Messaging API 並選 Provider
+   （**選定後不能改**）→ 到 [LINE Developers Console](https://developers.line.biz/console/) 就會看到 channel
+2. Console 的 **Messaging API** 分頁開啟 **Allow bot to join group chats**（**必做**，不開完全收不到群組訊息）
 3. （建議）**LINE Official Account features** → 停用自動回覆、停用加好友歡迎訊息
 4. 取得兩把金鑰，**分別在不同分頁**：
    - **Basic settings** 分頁 → Channel secret
    - **Messaging API** 分頁 → Channel access token (long-lived) → 按 Issue
-5. （建議）**Messaging API** 分頁開啟 **Webhook redelivery**（預設關閉）：讓收 webhook 的主機在
-   本機 outbox 寫入失敗時，能靠 LINE 重送把事件補回來
 
 先把兩把金鑰記下來，**不要填進 repo 內的 `appsettings.json`**（會進版控）——正式環境的值
-填在 [Part C](#part-c設定站台目錄下的-appsettingsproductionjson) 提到的
-`appsettings.Production.json`，那個檔案不進版控。
+填在 [Part C](#part-c設定站台目錄下的站台設定檔) 的站台設定檔，那個檔案不進版控。
 
 ---
 
@@ -164,21 +164,25 @@ Edge 的加密設定檔 `Db\edge-settings.dat`。
 > `Deployment:Mode` 的合法值是 `AllInOne`／`Edge`／`Core`／`Viewer`／`EdgeProxy`；升級前的舊部署若還在用
 > `Full`／`Line`／`Db`，不用急著改，程式會自動接受並在 log 記一則提醒，但新部署一律用新名稱。
 
-### SQL Server：建表
+### 資料表：啟動時自動建立
 
-只有 SQL Server 需要手動建表；SQLite 由程式啟動時自動跑 migrations（見下方 D5）。
+兩種資料庫都由程式啟動時自動建表與升級（`Database:AutoMigrate`，預設開啟），不用手動做任何事。
+
+SQL Server 要先備妥：一個空的資料庫，以及對它有 `db_owner` 權限的登入。
+
+**環境規定不能讓程式改資料表時**，把 `Database:AutoMigrate` 設成 `false`，由有權限的人在裝了 .NET SDK 的機器上執行
+（先裝一次工具：`dotnet tool install --global dotnet-ef`）：
 
 ```bash
-cd MessageService.sln 所在目錄
-set ASPNETCORE_ENVIRONMENT=Production
-dotnet ef database update --project MessageService.Data --context SqlServerMessageDbContext --startup-project MessageService.Web
+dotnet ef database update --project MessageService.Data --startup-project MessageService.Web --context SqlServerMessageDbContext --connection "<正式資料庫的連線字串>"
 ```
+
+SQLite 把 `--context` 換成 `SqliteMessageDbContext`、連線字串用 `Data Source=<檔案的完整路徑>`。
+`--connection` 一定要給：沒給時會連到設計工具用的假資料庫，正式資料不會被更新。
 
 > 之後每次改動資料庫結構都要對兩個 provider（`SqliteMessageDbContext`／
 > `SqlServerMessageDbContext`）各自跑一次 `dotnet ef migrations add`——這是給熟悉 EF 的維護者
-> 看的，一般部署不需要碰這個。若不想在正式主機上安裝 SDK 執行 `dotnet ef`，可以把
-> `Database:AutoMigrate` 留預設值 `true`，讓應用程式啟動時自己跑 migrations（SQLite／SQL Server
-> 都適用；多實例同時啟動時有具名 mutex 防止互撞，見 D4 的 IIS 常駐設定）。
+> 看的，一般部署不需要碰這個。
 
 > **多台直連同一顆資料庫時**（三台拓撲的 Core 與 Viewer、或同機兩站台）：兩台都會在啟動時
 > 跑 migration，而那把具名 mutex **只跨行程、不跨機器**。請只讓 **Core 開
@@ -218,7 +222,7 @@ dotnet ef database update --project MessageService.Data --context SqlServerMessa
    交易紀錄檔空間不夠會直接失敗並回滾（回滾同樣要花跟正向操作差不多的時間），升級前
    檢查可用空間、必要時先擴充或先做一次紀錄檔備份釋放空間
 4. **先備份**：完整備份（見下方 Part I）加上升級前的還原點，確認備份確實可還原再開始
-5. 跑 `dotnet ef database update`（見上方指令），確認新版 log 沒有錯誤後才恢復對外服務
+5. 換上新版啟動，或先手動執行上方的 `dotnet ef database update`，確認新版 log 沒有錯誤後才恢復對外服務
 
 `ALTER COLUMN` 鎖表這件事 SQLite 環境不受影響——既有檔案由 `LegacySqliteBaseliner` 一次性
 橋接到 baseline，之後跟全新 SQLite migrations 走同一條路。**但下一節的 `SplitBlobTables`
@@ -255,9 +259,9 @@ dotnet ef database update --project MessageService.Data --context SqlServerMessa
 
 1. **停掉站台**（IIS 管理員停止站台與應用程式集區）。
 2. **備份 `messages.db`**，並確認磁碟可用空間 ≥ 目前檔案大小（升級中途需要約兩倍）。
-3. **離線跑 migration**（在有 SDK 的機器上，連線字串指到那顆檔案）：
+3. **離線跑 migration**（在有 SDK 與 `dotnet-ef` 的機器上，`--connection` 指到那顆檔案）：
    ```bash
-   dotnet ef database update --project MessageService.Data --context SqliteMessageDbContext --startup-project MessageService.Web
+   dotnet ef database update --project MessageService.Data --startup-project MessageService.Web --context SqliteMessageDbContext --connection "Data Source=<messages.db 的完整路徑>"
    ```
 4. 部署新版 build 並啟動站台——此時自動 migration 只是一次冪等的空操作。
 5. 確認服務正常後，另外安排一次 `VACUUM` 回收空間。
@@ -316,7 +320,7 @@ dotnet ef database update --project MessageService.Data --context SqlServerMessa
 
 ### D3. 資料夾權限
 
-`appsettings.Production.json` 所在資料夾、`logs/` 資料夾都要給 IIS 應用程式集區的執行帳號
+站台設定檔所在資料夾、`logs/` 資料夾都要給 IIS 應用程式集區的執行帳號
 （預設 `ApplicationPoolIdentity`）完整讀寫權限——一般情況下站台目錄整層開好這個權限就夠，
 SQLite 檔案（`messages.db`／`outbox.db`）預設就放在站台目錄下的 `Db\` 子資料夾，自動涵蓋
 在內，不用另外設定；程式第一次啟動時會自動建立這個子資料夾。
@@ -639,7 +643,9 @@ LINE redelivery 補送（轉換時段建議挑訊息量低的時候）。
    Webhook URL 貼上 → **Update**
 3. 按 **Verify**，顯示 **Success** 代表網址通、Channel Secret 也對
 4. **Use webhook** 切成啟用
-5. 用 Bot 的 Basic ID 或 QR code，把 Bot 加入要收錄的正式 LINE 群組
+5. **Webhook redelivery** 切成啟用（預設關閉）：主機短暫停機、逾時或寫入失敗時，由 LINE 重送補回；沒開就直接掉訊息
+6. **Error statistics aggregation** 切成啟用（預設關閉）：開啟後才能在 **Webhook errors** 分頁查到送不進來的時間與原因
+7. 用 Bot 的 Basic ID 或 QR code，把 Bot 加入要收錄的正式 LINE 群組
 
 ---
 
@@ -659,7 +665,8 @@ LINE redelivery 補送（轉換時段建議挑訊息量低的時候）。
 - [ ] 站台啟動無錯誤（看 `logs/messageservice-{日期}.log`）
 - [ ] `GET /healthz` 與 `GET /healthz/ready` 都回 200（見下方「健康檢查端點」）
 - [ ] LINE Console 的 Webhook **Verify** 顯示 Success
-- [ ] Bot 加入測試群組後發一則文字，Edge／AllInOne 的 log 出現 `Saved text message`
+- [ ] Bot 加入測試群組後發一則文字，收訊主機（AllInOne／Edge）的 log 出現
+      `Queued text message`，能直連資料庫的主機（AllInOne／Core）出現 `DirectIngestSink|Saved text message`
 - [ ] 檢視端網頁看得到剛才那則訊息
 - [ ] 發一張圖片，幾秒內從 Pending 變成能點開看
 - [ ] 用白名單外的 IP 連檢視端，應該被拒絕（驗證 `Viewer:AllowedClientIps` 真的生效）
@@ -673,10 +680,10 @@ LINE redelivery 補送（轉換時段建議挑訊息量低的時候）。
       「主機狀態」區塊，確認這台主機的狀態燈是「正常」且「最後回報」在一分鐘內
       （心跳服務跟保留期清除、outbox 排空同樣是 `BackgroundService`，行程被 IIS 回收的話
       心跳會第一個停）
-- [ ] 站台目錄的存取權限只開放應用程式集區帳號與管理者——`appsettings.Production.json`
+- [ ] 站台目錄的存取權限只開放應用程式集區帳號與管理者——站台設定檔
       含明文機密，不該讓其他人（或其他應用程式集區）讀得到
 - [ ] 重佈演練：用你實際會用的重佈方式（不是隨便解壓一份到別的資料夾）跑一次，確認
-      `appsettings.Production.json` 還在、內容沒被覆蓋，**且 `Db\messages.db`／
+      站台設定檔還在、內容沒被覆蓋，**且 `Db\messages.db`／
       `Db\outbox.db`（或你改指到的絕對路徑）也還在、資料沒有遺失**——「先清空目錄再放
       新版」的重佈方式（robocopy `/MIR`、Web Deploy 同步刪除、砍資料夾重解壓）預設會把
       `Db\` 與設定檔一起清掉，排除參數見 [Part B](#part-b發布程式) 的「重佈方式注意」
@@ -809,10 +816,10 @@ SQL Server 沒有這個問題，不需要對應的步驟。
 
 | 症狀 | 原因 |
 |---|---|
-| 網頁全部 500 | SQLite：資料夾權限不夠、migrations 沒跑成功（看 log）。SQL Server：忘記跑 `dotnet ef database update` |
+| 網頁全部 500 | 資料表沒有建立成功（看 log）。SQLite：資料夾權限不夠。SQL Server：登入沒有建表權限，或 `Database:AutoMigrate=false` 卻沒有手動更新 |
 | 檢視端連不進去 | `Viewer:AllowedClientIps` 沒設或 IP 不在名單內（空陣列＝全拒，是刻意設計） |
 | Webhook Verify 失敗 | Channel Secret 錯、防火牆沒開對外 port、或憑證無效；完整排查見 [LINE-BOT-SETUP.md](LINE-BOT-SETUP.md#疑難排解) |
-| 群組訊息完全收不到 | 沒開 Allow bot to join group chats，或沒開 Use webhook |
+| 群組訊息完全收不到 | 沒開 Allow bot to join group chats、沒開 Use webhook，或群組裡已經有別的官方帳號 |
 | 訊息卡在 Pending 不會變 Completed | Channel Access Token 錯誤／過期；拆機模式檢查 `Ingest:ApiKey` 兩端是否一致 |
 | SQLite 寫入失敗（EACCES 之類） | IIS 應用程式集區帳號沒有資料夾寫入權限 |
 | 拆機模式大檔案上傳失敗 | `web.config` 的 `maxAllowedContentLength` 跟 `Ingest:MaxContentBytes` 沒對齊（見 [Part E2](#e2-iis-上傳大小限制容易漏掉的一步)） |

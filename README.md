@@ -138,7 +138,7 @@ dotnet user-secrets set "Line:ChannelAccessToken" "<你的 access token>"
 
 完整的逐步操作（建立 Bot、取得金鑰、Webhook 設定、測試驗收、疑難排解）見 **[docs/LINE-BOT-SETUP.md](docs/LINE-BOT-SETUP.md)**。快速版：
 
-1. LINE Developers Console 建立 Messaging API channel，**啟用 Allow bot to join group chats**（不開就完全收不到群組訊息）
+1. 建立 LINE 官方帳號 → 在 OA Manager 啟用 Messaging API 並選 Provider（**選定後不能改**）→ 到 LINE Developers Console **啟用 Allow bot to join group chats**（不開就完全收不到群組訊息）
 2. 取得 Channel Secret（Basic settings 分頁）與 Channel Access Token（Messaging API 分頁），用 user-secrets 寫入
 3. `dotnet run --project MessageService.Web --urls http://localhost:5072` 啟動（刻意只掛 HTTP；`Http:UseHttpsRedirection` 預設 false，別開它，否則 LINE 的 webhook 會被轉址擋掉）
 4. 用 dev tunnel 或 ngrok 將該 port 開成 HTTPS URL
@@ -300,7 +300,7 @@ dotnet user-secrets set "Line:ChannelAccessToken" "<你的 access token>"
 | WebhookEventId | nvarchar(450) | LINE 事件 ID，唯一索引（防 redelivery 重複寫入） |
 | LineMessageId | nvarchar(max) | LINE 的 message id |
 | GroupId | nvarchar(64) | 來源群組；`(GroupId, Id)` 與 `(GroupId, EventTimestamp)` 各有複合索引，支撐依群組翻頁/搜尋的主要查詢路徑 |
-| UserId | nvarchar(64), null | 發言者（未加 bot 好友時可能為 null） |
+| UserId | nvarchar(64), null | 發言者（LINE 沒有提供使用者 ID 時為 null，例如從未在手機版 LINE 同意提供個人資料的使用者） |
 | MessageType | nvarchar(20) | text / sticker / image / video / audio / file |
 | Text | nvarchar(max), null | 文字內容或 `(貼圖)`（顯示時會套遮蔽規則；應用層加密開啟時此欄位以 `ENC2:` 前綴整值加密存放，見 [docs/ENCRYPTION.md](docs/ENCRYPTION.md)） |
 | StickerId | nvarchar(max), null | 貼圖識別碼（僅 sticker 型別；此欄位加入前收到的貼圖為 null，檢視端 fallback 顯示文字） |
@@ -374,12 +374,8 @@ Migrations 放在 `MessageService.Data`，**每個 provider 一套獨立的 migr
   `AnonymousIdentities`），再標記為已套用到 baseline，之後 `Database.Migrate()`
   接手處理更新的 migrations——**既有部署升級不需要手動刪檔重建**。
 - **全新的 SQLite 檔案**：`Database.Migrate()` 直接從頭建表。
-- **SQL Server**：正式環境若不想在伺服器上安裝 SDK 執行 `dotnet ef`，把 `AutoMigrate` 留
-  預設值 `true` 讓應用程式自己跑；想手動控制的話：
-
-  ```bash
-  ASPNETCORE_ENVIRONMENT=Production dotnet ef database update --project MessageService.Data --context SqlServerMessageDbContext --startup-project MessageService.Web
-  ```
+- **環境規定不能讓程式改資料表**：把 `AutoMigrate` 設成 `false` 後手動更新，指令見
+  [docs/DEPLOYMENT-GUIDE.md](docs/DEPLOYMENT-GUIDE.md#資料表啟動時自動建立)。
 
 多實例（同機多站台，或未來多 worker）同時啟動時，`Database.Migrate()` 前會取一個具名
 mutex，避免兩邊同時建 `__EFMigrationsHistory` 互相打架。**這把鎖只跨行程、不跨機器**：

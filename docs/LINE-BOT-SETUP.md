@@ -24,30 +24,27 @@
 
 ## 步驟一：在 LINE 平台建立 Bot
 
-### 1-1. 登入 LINE Developers Console
+### 1-1. 建立 LINE 官方帳號
 
-前往 <https://developers.line.biz/console/>，用你的 LINE 帳號登入。第一次登入會要求建立開發者帳號（填名稱與 email）。
+Bot 就是一個 LINE 官方帳號，要先有帳號才能啟用 Messaging API。
 
-### 1-2. 建立 Provider（提供者）
+1. 開啟 [官方帳號申請表](https://entry.line.biz/form/entry/unverified)，用 LINE 帳號或 email 註冊 Business ID
+2. 填完申請表（帳號名稱就是群組裡看到的 Bot 名稱）→ 完成
+3. 到 [LINE Official Account Manager](https://manager.line.biz/)（以下簡稱 OA Manager）確認看得到這個帳號
 
-Provider 是「開發者／公司」層級的容器，底下才掛 channel。
+### 1-2. 啟用 Messaging API 並選 Provider
 
-1. 在 Console 首頁點 **Create a new provider**
-2. 輸入名稱（例如公司或團隊名稱，之後不易更改）
-3. 點 **Create**
+1. 在 OA Manager 點進帳號 → **設定** → **Messaging API** → **啟用 Messaging API**
+2. 第一次使用會要求填開發者姓名與 email
+3. 選擇或新建 **Provider**（代表開發者或公司的容器）
 
-### 1-3. 建立 Messaging API Channel
+> **Provider 選定後不能改**，也不能解除。同一個人在不同 Provider 底下會拿到不同的使用者 ID；
+> 請選自己或公司管理的 Provider，不要掛在別家廠商名下。
 
-Channel 就是實際的 Bot。
+### 1-3. 在 Developers Console 確認 channel
 
-1. 在剛建立的 Provider 頁面點 **Create a Messaging API channel**
-   - 若看到要你先建立 LINE Official Account 的引導，照著走完再回來；新版流程會先在 LINE Official Account Manager 建立官方帳號，再回到 Console 綁定
-2. 依序填寫：
-   - **Channel name**：Bot 顯示名稱（群組中會看到這個名字）
-   - **Channel description**：用途說明
-   - **Category / Subcategory**：選最接近的分類
-   - **Email address**：聯絡信箱
-3. 勾選同意條款 → **Create**
+用同一個帳號登入 [LINE Developers Console](https://developers.line.biz/console/)，點進剛才選的
+Provider，會看到一個 Messaging API channel。後面的設定都在這裡做。
 
 ### 1-4. 開啟群組功能（本專案必做）
 
@@ -57,6 +54,9 @@ Channel 就是實際的 Bot。
 2. 找到 **Allow bot to join group chats**，切換成 **啟用**
 
 沒開這項的話，Bot 根本無法被邀請進群組，自然一則訊息都收不到。
+
+> - **一個群組只能有一個官方帳號**。群組裡已經有別的官方帳號時，這個 Bot 加不進去。
+> - **多人聊天室不收**。只收「群組」的訊息；舊版 LINE 留下來的多人聊天室不是群組，請另外建立群組。
 
 ### 1-5. 關閉自動回覆（建議）
 
@@ -89,7 +89,8 @@ Channel 就是實際的 Bot。
 2. 捲到 **Channel access token (long-lived)**
 3. 點 **Issue** 產生，複製整串（很長，注意複製完整）
 
-> LINE 官方建議正式環境改用有效期 30 天的短期 token 或 v2.1 token 以策安全。本專案目前的 `LineProfileClient` / `LineContentClient` 是在啟動時把 token 讀進 `HttpClient` 的 Authorization 標頭，**不支援自動換發**，所以先用 long-lived token。若日後改用短期 token，需要另外實作換發機制。
+> 本專案使用 long-lived token，**不支援自動換發**短期 token。需要換 token 時直接改設定檔的值即可，
+> 每次呼叫 LINE 都會讀目前的設定，不用重啟。
 
 ### 2-3. 寫入專案設定
 
@@ -169,6 +170,10 @@ ngrok http 5072
    路徑 `/api/line/webhook` 是固定的（定義在 `LineWebhookController`），不能改。
 4. 點 **Update**
 5. 把 **Use webhook** 切換成 **啟用**（沒開的話 LINE 不會推送任何事件）
+6. 把 **Webhook redelivery** 切換成 **啟用**（預設關閉）。服務短暫停機、逾時或寫入失敗時，LINE 會重送那則事件；
+   沒開就等於直接掉那則訊息。重送造成的重複會由程式擋掉
+7. 把 **Error statistics aggregation** 切換成 **啟用**（預設關閉）。開啟後才會出現 **Webhook errors** 分頁，
+   可以查到 LINE 送不進來的時間與原因；開啟之前的錯誤不會補記
 
 ### 3-4. 用 Verify 按鈕確認連通
 
@@ -189,7 +194,7 @@ ngrok http 5072
 2. 用你的 LINE 手機 App 搜尋該 ID 或掃 QR code，加為好友
 3. 建立一個測試群組，**邀請這個 Bot 進群組**
 
-> 建議也讓所有測試參與者都把 Bot 加為好友。成員顯示名稱是靠 LINE profile API 取得的，非好友的成員有機會抓不到名稱，畫面上就只會顯示 `U` 開頭的原始 ID（程式有 fallback，不會壞，只是不好看）。
+> 群組成員**不需要**加 Bot 為好友，名稱與頭貼一樣抓得到。加好友只是為了讓你能邀請 Bot 進群組。
 
 ### 4-2. 在群組發各種訊息
 
@@ -212,8 +217,9 @@ log 同時輸出到 Console 與**執行檔目錄**下的 `logs/messageservice-{�
 正常會看到：
 
 ```
-INFO|WebhookEventHandler|Saved text message <id> from group <groupId>
-INFO|WebhookEventHandler|Saved image message <id> from group <groupId> (content download queued)
+INFO|WebhookEventHandler|Queued text message <id> from group <groupId> to outbox
+INFO|DirectIngestSink|Saved text message <id> from group <groupId>
+INFO|DirectIngestSink|Saved image message <id> from group <groupId> (has pending content)
 INFO|ContentDownloadService|Downloaded content 3 for message <id> (152340 bytes, image/jpeg)
 INFO|RetentionCleanupService|Next retention cleanup scheduled at 2026-07-30 03:00
 ```
@@ -226,7 +232,8 @@ INFO|RetentionCleanupService|Next retention cleanup scheduled at 2026-07-30 03:0
 | `Transcoding did not succeed ...` | 影片/語音在 LINE 端轉檔失敗，該筆內容標記 Failed |
 | `All 3 download attempts failed ...` | 下載重試耗盡，多半是 access token 錯誤或網路問題 |
 | `Group summary unavailable for group ...` | 群組名稱抓不到，畫面會 fallback 顯示 GroupId |
-| `Member profile unavailable for group ... user ...` | 成員名稱抓不到（常見於未加 Bot 好友者） |
+| `Member profile unavailable for group ... user ...` | LINE 沒有這位成員的資料（例如已退出群組），畫面顯示原始 ID |
+| `Member profile lookup failed ...` | 查詢失敗，訊息尾端寫明原因（token、逾時、DNS 等），稍後自動重試 |
 | `Skipping duplicate webhook event ...` | LINE 重送了同一事件，已正確去重，屬正常 |
 
 ### 4-4. 查資料庫確認
@@ -281,13 +288,14 @@ AllInOne 模式下收錄與檢視在同一個行程——直接開瀏覽器連�
 
 1. **確認 `Allow bot to join group chats` 有啟用**（步驟 1-4）——這是最常見原因
 2. 確認 **Use webhook** 已啟用
-3. 確認 Bot 真的在群組裡（群組成員清單看得到）
+3. 確認 Bot 真的在群組裡（群組成員清單看得到）。一個群組只能有一個官方帳號，已經有別的就加不進去；
+   多人聊天室不收
 4. 一對一聊天測試看看：若私訊收得到、群組收不到，幾乎可以確定是群組設定沒開
 5. 注意本專案**只收群組訊息**，私訊會被 `WebhookEventHandler` 過濾掉不寫入資料庫——用私訊測試時看 log 有進來就好，不要期待資料庫有資料
 
 ### log 出現 `Rejected webhook request with invalid signature`
 
-channel secret 不正確。重新從 **Basic settings** 分頁複製（不要複製到 access token），重設 user-secrets 後**重啟服務**（設定是啟動時讀取的）。
+channel secret 不正確。重新從 **Basic settings** 分頁複製（不要複製到 access token），user-secrets 改完要**重啟服務**；正式環境的站台設定檔存檔後即生效，不用重啟。
 
 ### 媒體一直卡在 Pending
 
@@ -297,18 +305,21 @@ channel secret 不正確。重新從 **Basic settings** 分頁複製（不要複
 - Edge 主機可直接用 `/edge-admin` 的連線測試分頁一鍵驗四個 LINE 網域的連通性
 - 完全沒有失敗 log、訊息卻都有進來 → 查 log 有沒有 `此主機不做 LINE outbound`（`Line:OutboundHere` 設定問題）
 - 影片/語音需要等 LINE 轉檔，預設最多輪詢 5 秒 × 24 次（2 分鐘）；大檔可能需要調高 `ContentDownload:TranscodingMaxPolls`
-- 服務重啟時會自動把殘留的 Pending 重新排入下載佇列（log 會出現 `Requeued N pending content downloads from previous run`），所以中途斷掉不會永久遺失
+- 服務重啟時會自動把殘留的 Pending 重新排入下載佇列（log 會出現 `Requeued N content downloads from previous run`），所以中途斷掉不會永久遺失
 
 ### 訊息有進來，但發言者顯示成 `U` 開頭亂碼
 
-該成員的 profile 抓不到，通常是沒把 Bot 加為好友。程式有 fallback 不會壞。快取有 7 天有效期（`ProfileCache:RefreshAfter`），成員加好友後，下次該成員發言且快取過期時會自動補上名稱。
+該成員的名稱抓不到。跟有沒有加 Bot 為好友無關，看 log 分辨原因：
+
+- `Member profile lookup failed ...`：查詢失敗，訊息尾端會寫是 token 無效、逾時或 DNS 等。修好後程式每 15 分鐘
+  補刷一次（`ProfileCache:BackfillIntervalMinutes`），名稱會自動補上
+- `Member profile unavailable ...`：LINE 沒有這位成員的資料，例如發言後已退出群組
 
 ### 正式環境部署注意
 
-- 資料表預設由啟動時的 `Database.Migrate()` 自動建立與升級（`Database:AutoMigrate`，預設 true；**三台拓撲請只在 Core 開、Viewer 設 false**）；嚴管環境要手動跑的話：`dotnet ef database update --project MessageService.Data --startup-project MessageService.Web --context SqlServerMessageDbContext`（SQLite 換 `--context SqliteMessageDbContext`），見 DEPLOYMENT-GUIDE.md
+- 資料表由程式啟動時自動建立與升級，**三台拓撲只在 Core 開 `Database:AutoMigrate`、Viewer 設 false**；要手動更新時見 [DEPLOYMENT-GUIDE.md](DEPLOYMENT-GUIDE.md#資料表啟動時自動建立)
 - Webhook URL 改成正式網域，一個 channel **只能設定一個** webhook URL（開發與正式不能共用同一個 channel，建議各自建立 channel）
 - 檢視端的 IP 白名單：本專案預設的 **IIS in-process 託管不要開** `UseForwardedHeaders`——那個模式下中介層看到的已經是真實來源 IP，開了反而會去信任偽造得了的標頭。只有 IIS 前面又疊了獨立反向代理（nginx／雲端 LB）或改用 out-of-process 託管時才需要開，而且必須同時設定 `KnownProxies`／`KnownNetworks`，否則上游送來的 `X-Forwarded-For` 會被忽略，等於白開。詳見 README 的「IP 白名單」段
-- **Webhook redelivery 建議開啟**（Messaging API 分頁，預設關閉）：收錄端只有在「本機 outbox 寫不進去」時才會回 500，靠 LINE 重送把那則事件補回來（重送造成的重複由 `WebhookEventId` 唯一索引擋掉）。沒開這個選項的話，那類失敗就等於直接掉那則訊息
 - 若啟用了應用層加密，每一台直連資料庫的主機（AllInOne／Core／Viewer）的 `Encryption:Key` 必須完全一致，見 [ENCRYPTION.md](ENCRYPTION.md)
 
 ---

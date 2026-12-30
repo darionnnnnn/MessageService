@@ -657,7 +657,7 @@ T8、T9 在 CI 只驗程式行為，IIS 上的操作步驟沒有環境可走，�
 | B1 | 建立 channel 改寫：註冊 Business ID → 建官方帳號 → OA Manager 啟用 Messaging API 並選 Provider（**選定後不能改**）→ 回 Console | `LINE-BOT-SETUP.md:31-50`、`DEPLOYMENT-GUIDE.md:74`、`README.md:141` | 三處都提到 OA Manager 與「選定後不能改」；`Create a Messaging API channel` 0 筆 |
 | B2 | 更正好友敘述；補「一個群組只能有一個官方帳號」「多人聊天室不收」 | `README.md:303`、`LINE-BOT-SETUP.md:192,229,280-286,304` | 兩句都在；`沒把 Bot 加為好友`、`未加 Bot 好友`、`未加 bot 好友` 0 筆 |
 | B3 | 重送開關移入必做；補「要先開 Error statistics aggregation 才查得到 webhook 錯誤」 | `LINE-BOT-SETUP.md` 步驟 3-3、指南 Part F | 必做段落含 `Webhook redelivery` 與 `Error statistics aggregation` |
-| B4 | 過時敘述：換 token 不用重啟、log 範例、SQL Server 建表、無後綴檔名 | `LINE-BOT-SETUP.md:92,215-216,286,290`、`DEPLOYMENT-GUIDE.md:84,85,101,165,315,658,808` | `只有 SQL Server 需要手動建表`、`Saved text message`、`設定是啟動時讀取的`、`是在啟動時把 token 讀進` 都是 0 筆；文件裡的 log 範例在原始碼找得到 |
+| B4 | 過時敘述：換 token 不用重啟、log 範例、SQL Server 建表、無後綴檔名 | `LINE-BOT-SETUP.md:92,215-216,286,290`、`DEPLOYMENT-GUIDE.md:84,85,101,165,315,658,808` | `只有 SQL Server 需要手動建表`、`WebhookEventHandler|Saved`、`設定是啟動時讀取的`、`是在啟動時把 token 讀進` 都是 0 筆；文件裡的 log 範例在原始碼找得到 |
 | B5 | 手動更新資料庫的指令補 `--connection`，並寫明要先安裝 `dotnet-ef`。主路徑仍是啟動時自動更新 | 指南 | 對舊版 SQLite 副本照指令執行：更新的是指定的檔案，舊資料筆數不變。需先徵得同意安裝 `dotnet-ef` 到暫存資料夾 |
 | B6 | 指南 E5「拓撲轉換」改寫成 D5 的步驟 | `DEPLOYMENT-GUIDE.md:610-625` | 由 D5 的實走驗收 |
 | B7 | **最快路徑補兩步**：最前面加「先完成 Part A（含允許 Bot 加入群組）」；Verify 之後加「開 Use webhook 與重送、把 Bot 邀進群組、發一則並在檢視端看到」。現在照 5 步做完，Verify 會成功但一則訊息都收不到 | `DEPLOYMENT-GUIDE.md:18-36` | 從全新資料夾照做，簽章訊息出現在檢視端（VM） |
@@ -941,8 +941,9 @@ LINE 上游用本機假伺服器代替，沒有連到真正的 LINE。測試內�
 | A2 | 主代理 | 改前列出 2 筆弱點，改後整個方案 0 筆 | 上游 EF Core 10.0.16 已換掉有弱點的版本，所以升 EF Core，沒有另外釘版本；`SQLitePCLRaw` 的舊釘選擋住升級，一併移除（由 EF Core 帶入 2.1.14） |
 | A3 | sonnet 實作、opus 審查 | 改前 7 項紅（影片 410 丟例外、下載打 3 次、202 被存成內容、推送與拉取都不會標失敗），改後相關 160 項全過；突變拿掉「貼圖例外」會轉紅 | 推送與拉取的流程用行程內整合測試，沒有起兩個實體行程。EdgeProxy 原樣轉送狀態碼為讀碼確認 |
 | A5、A6 | sonnet 實作、opus 審查 | 改前單機誤設拉取模式與改成 Core 後，訊息都不落地（3 項紅）；改後相關 353 項全過。舊版累積 1 筆再換新版：資料庫 0 筆變 1 筆（實際行程）。突變拿掉「檔案存在」條件會轉紅 | 心跳不回報 Core 的殘留筆數：該欄位只代表收 webhook 的主機，殘留看 log。佇列檔損毀或唯讀時 Core 會啟動失敗（實測），B8 補進文件。D5 步驟切換於批次 A 收尾時在 VM 驗 |
+| B1～B4、B7（文字） | 主代理 | 搜尋腳本全數符合；壞掉的頁內連結 2 個變 0；文件裡的 log 範例 14 則都對得到原始碼 | B4 的 `Saved text message` 原定 0 筆是規劃寫錯：程式實際就是印這句，錯的是類別名稱與寫在哪台主機，通過條件已更正。B5 的指令與工具安裝說明已寫入，實跑要先徵得同意安裝 `dotnet-ef`。B7 的照做驗收在 VM 進行 |
 | D3 | 主代理（提前做，與批次 A 的檔案不重疊） | 改前「回應沒有啟動時間」得到西元 1 年，改後為空；相關 33 項全過 | 「開關 `line-direct.conf` 後看狀態」於批次 D 在 VM 驗 |
-| E-S1 | 主代理（提前做，只動資料層） | 新增 4 項測試：升級與降版後舊資料逐欄不變、三欄為空、SQL Server 指令沒有 `ALTER COLUMN`、加密時暫存文字是密文、時間範圍查詢可用。相關測試全過 | 30 萬則查找改為一次性量測，沒有寫成計時測試（容易受主機負載影響）：最差 48 毫秒，走既有 `(GroupId, Id)` 索引。更新檔用專案內建的 EF Design 套件產生，沒有安裝 `dotnet-ef` |
+| E-S1 | 主代理（提前做，只動資料層；CI 通過） | 新增 4 項測試：升級與降版後舊資料逐欄不變、三欄為空、SQL Server 指令沒有 `ALTER COLUMN`、加密時暫存文字是密文、時間範圍查詢可用。相關測試全過 | 30 萬則查找改為一次性量測，沒有寫成計時測試（容易受主機負載影響）：最差 48 毫秒，走既有 `(GroupId, Id)` 索引。更新檔用專案內建的 EF Design 套件產生，沒有安裝 `dotnet-ef` |
 
 ## 體檢交接
 
