@@ -1,0 +1,67 @@
+## webhook
+post => 200 :: webhook[] POST /api/line/webhook body=13 {"host":"127.0.0.1:9101","content-type":"application/json","x-line-signature":"SIG","content-length":"13"}
+trailing slash+case => 200 :: webhook[] POST /api/line/webhook body=2
+get => 405 :: (no upstream)
+512KB => 200 :: webhook[] POST /api/line/webhook body=524288
+512KB+1 => 413 :: (no upstream)
+client abort 300ms, backend 3s => 200 :: webhook[] POST /api/line/webhook body=2
+## line outbound
+api => 200 :: dns:api.line.me | LINE[api.line.me] GET /v2/bot/group/C1/member/U1?x=1&y=%2F body=0 {"host":"api.line.me","authorization":"Bearer T"}
+data => 200 :: dns:api-data.line.me | LINE[api-data.line.me] GET /v2/bot/message/1/content body=0
+sticker => 200 :: dns:stickershop.line-scdn.net | LINE[stickershop.line-scdn.net] GET /stickershop/v1/sticker/1/android/sticker.png body=0
+image => 200 :: dns:profile.line-scdn.net | LINE[profile.line-scdn.net] GET /0hAbC-_~x body=0
+redirect untouched => 302 loc=https://evil.example/x :: LINE[api.line.me] GET /redir body=0
+big stream => 200 bytes=3000115 :: LINE[api-data.line.me] GET /big body=0
+not edge => 403 :: (no upstream)
+not edge+spoof => 403 :: (no upstream)
+post => 405 :: (no upstream)
+img evil.example => 403 :: (no upstream)
+img evil.example%23.line.me => 403 :: (no upstream)
+img evil.example%2F.line.me => 403 :: (no upstream)
+img evil.example%3F.line.me => 403 :: (no upstream)
+img a@evil.example => 403 :: (no upstream)
+img evil.example%40x.line.me => 403 :: (no upstream)
+img api.line.me:8443 => 403 :: (no upstream)
+img api.line.me%3A8443 => 403 :: (no upstream)
+img api.line.me.evil.example => 403 :: (no upstream)
+img evilline.me => 403 :: (no upstream)
+img line.me => 403 :: (no upstream)
+img .line.me => 502 :: (no upstream)
+img a%00.line.me => 400 :: (no upstream)
+img a%0d%0aX.line.me => 403 :: (no upstream)
+img a%5C.line.me => 403 :: (no upstream)
+/line/api/../../api/ingest/events => 404 :: (no upstream)
+/line/api/..%2f..%2fx => 403 :: (no upstream)
+/line/api//evil.example/x => 200 :: LINE[api.line.me] GET /evil.example/x body=0
+/line/api/%0d%0aX-Evil:%201 => 404 :: (no upstream)
+/line/api/a%3Fb%23c%25d => 200 :: LINE[api.line.me] GET /a%3Fb%23c%25d body=0
+/line/ => 404 :: (no upstream)
+/line/other/x => 404 :: (no upstream)
+/line => 404 :: (no upstream)
+## viewer
+allowed+spoof => 200 :: viewer[] GET /MSLine/?q=%2F%20a body=0 {"host":"127.0.0.1:9102","x-forwarded-for":"<VIEWER_IP>","x-forwarded-proto":"https","range":"bytes=0-1"}
+denied+spoof => 403 :: (no upstream)
+range => 206 :: viewer[] GET /big body=0 {"range":"bytes=10-1009"}
+full => 200 bytes=3000115 :: viewer[] GET /big body=0
+/api/ingest/events => 404 :: (no upstream)
+/API/Ingest => 404 :: (no upstream)
+/api%2Fingest/events => 404 :: (no upstream)
+/x/..%2fapi/ingest => 404 :: (no upstream)
+//api//ingest => 404 :: (no upstream)
+/api/./ingest => 404 :: (no upstream)
+/api%5Cingest => 404 :: (no upstream)
+/api\ingest => 404 :: (no upstream)
+/%u0061pi/ingest => 400 :: (no upstream)
+/%2561pi/ingest => 200 :: viewer[] GET /%2561pi/ingest body=0
+/edge-admin => 404 :: (no upstream)
+/proxy-admin/errors => 403 :: (no upstream)
+/api/edge/poll => 404 :: (no upstream)
+/api/ingest;x/events => 200 :: viewer[] GET /api/ingest;x/events body=0
+/api/ingest%20 => 404 :: (no upstream)
+/api/ingest. => 404 :: (no upstream)
+/api/ingestion => 200 :: viewer[] GET /api/ingestion body=0
+## server
+healthz viewer => 200 :: (no upstream)
+wrong host => closed :: (no upstream)
+no sni, right host => 200 :: (no upstream)
+no sni, ip host => closed :: (no upstream)
