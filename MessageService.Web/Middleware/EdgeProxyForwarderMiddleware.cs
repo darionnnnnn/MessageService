@@ -65,9 +65,11 @@ public class EdgeProxyForwarderMiddleware(
         var httpClient = httpClientFactory.CreateClient(EdgeProxyOptions.HttpClientName);
         try
         {
-            // request body 逐位元組原封轉發（維持 HMAC 驗簽有效性）
+            // request body 逐位元組原封轉發（維持 HMAC 驗簽有效性）。
+            // 讀內文與轉發都刻意不用 RequestAborted：LINE 等不到回應就斷線時，訊息仍要送到 Edge，
+            // 逾時由 HttpClient 的 Timeout（EdgeProxy:TimeoutSeconds）控制
             using var memoryStream = new MemoryStream();
-            await context.Request.Body.CopyToAsync(memoryStream, context.RequestAborted);
+            await context.Request.Body.CopyToAsync(memoryStream);
             var rawBody = memoryStream.ToArray();
 
             using var requestMessage = new HttpRequestMessage(HttpMethod.Post, ForwardPath);
@@ -88,17 +90,11 @@ public class EdgeProxyForwarderMiddleware(
 
             requestMessage.Content = byteContent;
 
-            using var response = await httpClient.SendAsync(requestMessage, context.RequestAborted);
+            using var response = await httpClient.SendAsync(requestMessage);
 
             // 回應只透傳狀態碼，不回傳 body
             context.Response.StatusCode = (int)response.StatusCode;
             LogSuccess();
-        }
-        catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
-        {
-            // 客戶端主動中斷連線，原樣往外拋給 CancelledRequestMiddleware 處理。
-            // HttpClient 逾時丟的 TaskCanceledException 用的是內部 token，不會進到這個分支
-            throw;
         }
         catch (Exception ex)
         {

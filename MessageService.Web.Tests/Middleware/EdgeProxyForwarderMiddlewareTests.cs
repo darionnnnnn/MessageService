@@ -223,20 +223,43 @@ public class EdgeProxyForwarderMiddlewareTests
     }
 
     [Fact]
-    public async Task Middleware_ClientAborted_RethrowsForCancelledRequestMiddleware()
+    public async Task Middleware_ClientAborted_BackendTimeout_Returns502AndLogsWarning()
     {
-        // 客戶端主動斷線：RequestAborted 已取消、SendAsync 丟 OperationCanceledException——
-        // 必須原樣往外拋（交給 CancelledRequestMiddleware），不能吞成 502
+        // LINE 斷線後（RequestAborted 已取消）才發生的轉發逾時，一樣要回 502 並記 Warning
         var middleware = CreateMiddleware(
-            _ => throw new OperationCanceledException(),
-            out _, out _);
+            _ => throw new TaskCanceledException("HttpClient timeout"),
+            out _, out var logger);
 
         using var aborted = new CancellationTokenSource();
         aborted.Cancel();
         var context = NewWebhookContext();
         context.RequestAborted = aborted.Token;
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => middleware.InvokeAsync(context));
+        await middleware.InvokeAsync(context);
+
+        Assert.Equal(StatusCodes.Status502BadGateway, context.Response.StatusCode);
+        Assert.Equal(1, logger.Warnings);
+    }
+
+    [Fact]
+    public async Task Middleware_ClientAborted_StillForwardsToBackend()
+    {
+        // LINE 斷線（RequestAborted 已取消）時，訊息仍要送到 Edge
+        var forwarded = 0;
+        var middleware = CreateMiddleware(
+            _ => { Interlocked.Increment(ref forwarded); return new HttpResponseMessage(HttpStatusCode.OK); },
+            out _, out var logger);
+
+        using var aborted = new CancellationTokenSource();
+        aborted.Cancel();
+        var context = NewWebhookContext();
+        context.RequestAborted = aborted.Token;
+
+        await middleware.InvokeAsync(context);
+
+        Assert.Equal(1, forwarded);
+        Assert.Equal(StatusCodes.Status200OK, context.Response.StatusCode);
+        Assert.Equal(0, logger.Warnings);
     }
 
     [Fact]

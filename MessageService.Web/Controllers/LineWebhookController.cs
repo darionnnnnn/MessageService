@@ -16,10 +16,12 @@ public class LineWebhookController(
     ILogger<LineWebhookController> logger) : ControllerBase
 {
     [HttpPost]
-    public async Task<IActionResult> Post(CancellationToken cancellationToken)
+    public async Task<IActionResult> Post()
     {
+        // 刻意不用請求的取消訊號：LINE 等不到回應就斷線時（回收後的冷啟動要好幾秒），
+        // 跟著取消會讓這則訊息無聲消失。讀內文與寫入佇列一律做完
         using var memoryStream = new MemoryStream();
-        await Request.Body.CopyToAsync(memoryStream, cancellationToken);
+        await Request.Body.CopyToAsync(memoryStream);
         var rawBody = memoryStream.ToArray();
 
         var signature = Request.Headers["X-Line-Signature"].ToString();
@@ -34,7 +36,7 @@ public class LineWebhookController(
         {
             webhookRequest = JsonSerializer.Deserialize<WebhookRequest>(rawBody);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
             // 格式不合的 payload 重送也不會變好，回 200 避免 LINE 判定 webhook 失效而無限重試
             logger.LogError(ex, "Failed to parse webhook request body");
@@ -48,9 +50,9 @@ public class LineWebhookController(
 
         try
         {
-            await eventHandler.HandleAsync(webhookRequest, cancellationToken);
+            await eventHandler.HandleAsync(webhookRequest, CancellationToken.None);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
             // 這是唯一會讓事件真的遺失的失敗（本機 outbox 寫不進去：磁碟滿／DB 鎖住／損毀）——
             // 回 500 讓 LINE redelivery 接手重試；重送造成的重複由落地端 WebhookEventId

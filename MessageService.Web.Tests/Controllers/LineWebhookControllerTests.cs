@@ -190,4 +190,47 @@ public class LineWebhookControllerTests : IDisposable
 
         Assert.Fail("Message did not land in the database within the timeout — outbox forwarding did not run.");
     }
+
+    [Fact]
+    public async Task Post_RequestAlreadyAborted_StillEnqueuesMessage()
+    {
+        // LINE 等不到回應就斷線時，請求的取消訊號會觸發——訊息仍要寫入佇列並落地
+        const string webhookEventId = "evt-aborted-1";
+        var body = Encoding.UTF8.GetBytes($$"""
+            {"destination":"d","events":[{
+                "type":"message",
+                "webhookEventId":"{{webhookEventId}}",
+                "timestamp":1700000000000,
+                "source":{"type":"group","groupId":"G-ABORT","userId":"U-ABORT"},
+                "message":{"id":"m-abort-1","type":"text","text":"hello"}
+            }]}
+            """);
+        using var aborted = new CancellationTokenSource();
+        aborted.Cancel();
+
+        await _factory.Server.SendAsync(context =>
+        {
+            context.Request.Method = "POST";
+            context.Request.Path = "/api/line/webhook";
+            context.Request.ContentType = "application/json";
+            context.Request.ContentLength = body.Length;
+            context.Request.Body = new MemoryStream(body);
+            context.Request.Headers["X-Line-Signature"] = ComputeSignature(Encoding.UTF8.GetString(body));
+            context.RequestAborted = aborted.Token;
+        });
+
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline)
+        {
+            using var scope = _factory.Services.CreateScope();
+            var dbContext = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
+            if (await dbContext.GroupMessages.AnyAsync(m => m.WebhookEventId == webhookEventId))
+            {
+                return;
+            }
+            await Task.Delay(50);
+        }
+
+        Assert.Fail("取消訊號已觸發的請求，訊息沒有寫入佇列。");
+    }
 }
