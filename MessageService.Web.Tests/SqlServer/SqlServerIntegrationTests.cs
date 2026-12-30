@@ -65,11 +65,15 @@ public class SqlServerIntegrationTests : IDisposable
         Assert.Equal(1, await dbContext.Database.ExecuteSqlRawAsync(
             "UPDATE ViewerSettings SET NameDisplayMode = N'CustomAlias'"));
 
-        await migrator.MigrateAsync();
+        // 停在這一步就檢查：後面的 DefaultNameDisplayModeOriginal 會重設這個欄位，升到最新就看不出來了
+        await migrator.MigrateAsync(migrations[identityRemoval]);
+        Assert.Equal(
+            ["CustomAlias"],
+            await dbContext.Database.SqlQueryRaw<string>("SELECT NameDisplayMode AS Value FROM ViewerSettings").ToListAsync());
 
+        await migrator.MigrateAsync();
         var settings = Assert.Single(await dbContext.ViewerSettings.AsNoTracking().ToListAsync());
         Assert.Equal(ViewerSettings.SingletonId, settings.Id);
-        Assert.Equal(NameDisplayMode.CustomAlias, settings.NameDisplayMode);
     }
 
     [SqlServerFact]
