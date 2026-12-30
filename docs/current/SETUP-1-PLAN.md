@@ -939,6 +939,7 @@ LINE 上游用本機假伺服器代替，沒有連到真正的 LINE。測試內�
 | A0 | 主代理 | 守門測試：修正前 24 項只有第 4 個 migration 失敗，修正後 24／24。真 SQL Server 的 5 個案例由 CI 執行 | CI 從 Linux 容器改用 Windows 主機內建的 LocalDB：不需要密碼，也不必接受容器的授權條款 |
 | A1 | 主代理 | 改前五種後綴檔與 `edge-settings.dat` 都沒被忽略，改後全部命中、`deploy/` 樣板不受影響；副本放入六份設定檔與 `Db/` 後 publish，成品只有 `appsettings.json` | 開發用設定檔的資料庫路徑改成 `../messages.db`，與原本指到的位置相同。robocopy 於批次 A 收尾時在 VM 驗 |
 | A2 | 主代理 | 改前列出 2 筆弱點，改後整個方案 0 筆 | 上游 EF Core 10.0.16 已換掉有弱點的版本，所以升 EF Core，沒有另外釘版本；`SQLitePCLRaw` 的舊釘選擋住升級，一併移除（由 EF Core 帶入 2.1.14） |
+| D3 | 主代理（提前做，與批次 A 的檔案不重疊） | 改前「回應沒有啟動時間」得到西元 1 年，改後為空；相關 33 項全過 | 「開關 `line-direct.conf` 後看狀態」於批次 D 在 VM 驗 |
 
 ## 體檢交接
 

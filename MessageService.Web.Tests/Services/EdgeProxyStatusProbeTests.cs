@@ -130,6 +130,33 @@ public class EdgeProxyStatusProbeTests
         Assert.Equal(startTime, status.ProcessStartedAt);
     }
 
+    [Fact]
+    public async Task GetStatusAsync_NginxResponseWithoutProcessStartTime_ReturnsReachableTrueAndNull()
+    {
+        // nginx 前端沒有「行程啟動時間」可回（內容見 deploy/nginx/conf/ms/line-direct.conf）。
+        // 不可以因此顯示成西元 1 年
+        const string responseJson = """{"machineName":"nginx (see logs/error.log on that host)","entries":[]}""";
+        var handler = new FakeHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(responseJson, Encoding.UTF8, "application/json")
+        });
+        var options = new LineOptions
+        {
+            OutboundVia = LineOutboundVia.EdgeProxy,
+            OutboundProxyBaseUrl = "http://192.0.2.10/MSLine"
+        };
+        var probe = new EdgeProxyStatusProbe(
+            new StubHttpClientFactory(handler),
+            new FakeOptionsMonitor<LineOptions>(options),
+            TimeProvider.System,
+            NullLogger<EdgeProxyStatusProbe>.Instance);
+
+        var status = await probe.GetStatusAsync(CancellationToken.None);
+
+        Assert.True(status.Reachable);
+        Assert.Null(status.ProcessStartedAt);
+    }
+
     [Theory]
     [InlineData(HttpStatusCode.InternalServerError)]
     [InlineData(HttpStatusCode.BadGateway)]

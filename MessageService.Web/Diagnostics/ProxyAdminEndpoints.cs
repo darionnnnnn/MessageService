@@ -36,5 +36,5 @@ public static class ProxyAdminEndpoints
 /// </summary>
 public sealed record ProxyAdminErrorsResponse(
     string MachineName,
-    DateTimeOffset ProcessStartTimeUtc,
+    DateTimeOffset? ProcessStartTimeUtc,
     IReadOnlyList<LogBufferEntry> Entries);
