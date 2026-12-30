@@ -37,7 +37,7 @@
 
 ---
 
-## 部署前要決定的三件事
+## 部署前要決定的事
 
 1. **一台包辦（AllInOne）還是拆機？**
    - 收 webhook 的主機碰得到資料庫、單機就夠 → **AllInOne** 一台（多數情況選這個）
@@ -615,21 +615,9 @@ Edge 端的 outbox 排空預設會打 Core 的批次 ingest 端點（`POST /api/
 只是吞吐量變低），同時記一則警告 log。升級順序遵照這個原則就不會踩到：先升 Core，
 確認正常後再升 Edge。
 
-### E5. 拓撲轉換：從一種組合換成另一種
+### E5. 加減主機或換角色
 
-台數可以隨需求增減，同一份發行產物不必重新編譯。每種轉換要動的東西：
-
-| 轉換 | 要做什麼 |
-|---|---|
-| AllInOne → 加一台 Viewer | **硬前提：必須先改用 SQL Server**（Viewer 要直連同一顆資料庫，SQLite 是本機檔案不能跨機共用）。原機加 `Viewer:Enabled=false`，新機用 Viewer 樣板、`Database:AutoMigrate=false`（migration 只由一台跑） |
-| AllInOne → 拆成 Edge＋Core | 原機改 `Deployment:Mode=Core`；新機用 Edge 樣板。兩邊 `Ingest:ApiKey` 要一致，Core 端填 `Ingest:AllowedClientIps`。`Line:OutboundHere` 恰好一台設 `true`。原本的 `outbox.db` 留在原機，排空完才停用 |
-| 加一台 EdgeProxy | 新機用 EdgeProxy 樣板填 `EdgeProxy:TargetBaseUrl`，LINE Console 的 Webhook URL 改指 proxy。收 webhook 那台通常不用改設定——除非已啟用 E1f 的 webhook 來源限制，那要把 proxy 的 IP 加進允許清單，否則來源變成 proxy 之後會全被擋 |
-| 拆掉 EdgeProxy | LINE Console 的 Webhook URL 改回直指 Edge／AllInOne；若原本有設 `Line:OutboundVia=EdgeProxy` 要改回 `Direct` |
-| 切換 `Line:OutboundVia` | 改設定檔即對 outbound client 生效（連同 `Line:OutboundProxyBaseUrl`），不需重啟；但啟動驗證不會重跑，且設定頁改不到它 |
-| 改 `Ingest:Channel` 方向 | 見 E1b。Edge 設 `Pull` 時，Core 端一定要同時設好 `Ingest:EdgeBaseUrl`，否則兩邊都不主動連線、webhook 會收進 outbox 但永遠不落地 |
-
-轉換過程中訊息不會遺失：進了 outbox 的訊息由重試機制保證送達，尚未進來的靠
-LINE redelivery 補送（轉換時段建議挑訊息量低的時候）。
+見 [Part J](#part-j增減一層)。
 
 ---
 
@@ -812,6 +800,116 @@ SQL Server 沒有這個問題，不需要對應的步驟。
 
 ---
 
+## Part J：增減一層
+
+每一層都可以隨需求加上或拿掉，同一份發行產物不必重新編譯。各層的組合與選擇見
+[DEPLOYMENT-MODES.md](DEPLOYMENT-MODES.md#前端與後端的分層)，nginx 主機的安裝見
+[deploy/nginx/windows-install.md](../deploy/nginx/windows-install.md)。
+
+### J1. 動手前
+
+- **先確認 LINE Console 的 Webhook redelivery 已開**。停集區期間的訊息要靠 LINE 重送。
+- **「改 webhook 入口」是指改最靠近的上一層**，改完都到 LINE Console 按 Verify：
+
+  | 收 webhook 的主機前面是 | 改哪裡 |
+  |---|---|
+  | 沒有前端 | LINE Console 的 Webhook URL |
+  | nginx | nginx 的 `site.conf` [4]，改完重新載入 |
+  | `EdgeProxy` | 它的 `EdgeProxy:TargetBaseUrl`，改完回收集區 |
+
+  只有直接面對 LINE 的那台需要公開的 HTTPS 入口。
+- **有些設定存檔就生效，有些要回收集區。** 改設定檔不會讓 IIS 自動重啟，漏了這步會以為改好了：
+
+  | 存檔就生效 | 要回收集區 |
+  |---|---|
+  | `Viewer:AllowedClientIps`、`Ingest:AllowedClientIps`、`EdgeProxy:AllowedClientIps`、`WebhookSource:*`、兩把 LINE 金鑰、`Line:OutboundVia`、`Line:OutboundProxyBaseUrl` | `ForwardedHeaders:*`、`Viewer:Enabled`、`Ingest:ApiKey`（從無到有）、`Ingest:BaseUrl`、`Ingest:EdgeBaseUrl`、`Ingest:Channel`、`EdgeProxy:TargetBaseUrl`、`Database:*`、`ConnectionStrings:*` |
+
+- **Edge 用設定頁存過的項目，一律到設定頁改。** 加密檔優先於設定檔，改後者不會生效。
+- **換角色要先停集區**，改檔名後綴，同時改掉或刪掉檔案裡的 `Deployment:Mode`，再啟動。兩者不一致會啟動失敗；
+  執行中改檔名會立刻失去所有設定，檢視端回 403、webhook 回 401。
+- 後端在 nginx 後面時，`Http:UseHttpsRedirection` 維持關閉，否則 webhook 會收到轉址而失敗；
+  後端 IIS 站台要有一個不限主機名稱的內部繫結，nginx 才連得上。
+
+### J2. 步驟總表
+
+依順序做，前一步確認成功才做下一步。
+
+| 動作 | 步驟 |
+|---|---|
+| webhook 前加 nginx | 後面那台有開 webhook 來源限制時，先加 nginx 的 IP → 架好 nginx，驗證得到 401 → LINE 網址改指 nginx |
+| 拿掉 webhook 的 nginx | 後面那台先備妥公開的 HTTPS 入口 → 放寬來源限制 → LINE 網址改指它 → 關掉 `site.conf` [8] 的 `webhook.conf` 那一行並重新載入。**不可直接停掉 nginx**，它可能還負責其他層 |
+| 加 `EdgeProxy` | 新機用 `EdgeProxy` 樣板填 `EdgeProxy:TargetBaseUrl` → 後端的 webhook 來源限制加上它的 IP → 改 webhook 入口 |
+| 拿掉 `EdgeProxy` | 先把 LINE 對外請求改走別條路（[J4](#j4-切換-line-對外請求)）→ 後面那台有開 webhook 來源限制時：上一層是 nginx 就加它的 IP，直接面對 LINE 就放寬 → 直接面對 LINE 時備妥公開的 HTTPS 入口 → 改 webhook 入口，指到 `EdgeProxy` 後面那台 → 停用，並從來源限制移除它的 IP |
+| 檢視端前加 nginx | 見 [J3](#j3-檢視端前加-nginx) |
+| 拿掉檢視端的 nginx | 防火牆放行使用者直連後端 → 通知使用者改網址 → 關掉 `site.conf` [8] 的 `viewer.conf` 那一行並重新載入 → **最後**才清掉後端的 `ForwardedHeaders:KnownProxies`、回收集區 |
+| 加 Viewer | 資料庫必須是 SQL Server（SQLite 不能跨機共用）→ 原機若是 `AllInOne`，設 `Database:SqliteFallback=false` 並回收集區 → 新機用 Viewer 樣板填連線字串與 `Viewer:AllowedClientIps`，有啟用加密時另填同一把 `Encryption:Key` → 檢視端前有 nginx 時照下方「換檢視端主機」，沒有就通知使用者改網址 → 清空原機的 `Viewer:AllowedClientIps` |
+| 拿掉 Viewer | 原機填 `Viewer:AllowedClientIps`；有寫 `Viewer:Enabled=false` 就移除並回收集區 → 檢視端前有 nginx 時照下方「換檢視端主機」，沒有就通知使用者改網址 → 停用新機 |
+| `AllInOne` 拆成 `Edge`＋`Core` | 見 [J6](#j6-allinone-拆成-edgecore) |
+| `Edge`＋`Core` 併回 `AllInOne` | 見 [J7](#j7-edgecore-併回-allinone) |
+
+**換檢視端主機**（檢視端前有 nginx 時，使用者的網址不變）：目標主機先填 `Viewer:AllowedClientIps` 與
+`ForwardedHeaders:KnownProxies`，回收集區 → 改 `site.conf` [4] 的檢視端後端，重新載入 → 確認開得到 →
+才清空舊機的白名單或停用舊機。
+
+### J3. 檢視端前加 nginx
+
+1. nginx 對外開放時，先確認它看得到真實來源：用手機行動網路開 `https://網域/healthz`（會回 403），再看 nginx 的
+   `access.log` 第一欄。是手機的公網 IP 才可以繼續；**是路由器的內網 IP 就不可啟用**，否則外網任何人都進得來。
+2. 後端填 `ForwardedHeaders:KnownProxies`＝nginx 的 IP，**回收集區**。`Viewer:AllowedClientIps` 維持使用者的網段，
+   **不要加 nginx 的 IP**。
+3. 填 `site.conf` [6]，打開 [8] 的 `viewer.conf` 那一行，重新載入。
+4. 內部使用者用同一個網域開，內網 DNS 指到 nginx 的內網 IP。用 IP 開會被關閉連線。
+5. 防火牆不讓使用者網段直連後端；Edge 與監控另外放行。
+
+確認方式：從白名單內的電腦開得到；從白名單外的電腦開回 403，而且後端 log 記的是**那台電腦的 IP**。
+記的是 nginx 的 IP 時，代表第 2 步沒有生效，多半是忘了回收集區。
+
+### J4. 切換 LINE 對外請求
+
+下載媒體、查名稱與頭貼可以由收 webhook 的主機直連 LINE，或經由 nginx、`EdgeProxy`。
+
+1. 新路徑先開好，並設好允許清單：nginx 是 `site.conf` [5]，`EdgeProxy` 是 `EdgeProxy:AllowedClientIps`。
+   填的是**直接連到它的那一層**的 IP：走 nginx 再到 `EdgeProxy` 時，前者填 Edge，後者填 nginx。
+2. 改 `Line:OutboundProxyBaseUrl`；要改回直連就清空。**設定檔裡有寫 `Line:OutboundVia` 時要一起改或刪掉**：
+   寫著 `Direct` 又填網址的話仍然是直連，測試照樣成功，等到防火牆收掉外網才會壞。
+3. 用設定頁做連線測試，再發一張圖片與一段影片，**並確認新路徑那台的 log 有收到請求**。
+4. 關掉舊路徑。
+
+切換後要立刻確認：連續失敗約 2～3 小時後，那段期間的媒體就不會再自動重試。
+
+### J5. 換角色時要跟著搬的設定
+
+| 設定 | 漏了會怎樣 |
+|---|---|
+| `Line:ChannelSecret`、`Line:ChannelAccessToken` | 啟動失敗 |
+| `WebhookSource:*`（有開 webhook 來源限制時） | **變成不限制來源**，沒有任何錯誤 |
+| `Line:OutboundProxyBaseUrl`，以及有寫的 `Line:OutboundVia`（對外請求走代理時） | 主機沒有外網時，媒體全部下載失敗 |
+| 直接收到這台請求的那一層，允許清單改成新主機的 IP（經 nginx 時只改 `site.conf` [5]，不動 `EdgeProxy`） | 同上，代理回 403 |
+
+Edge 用設定頁改過的值存在加密檔裡，不會出現在設定檔，要逐項核對設定頁。
+
+### J6. AllInOne 拆成 Edge＋Core
+
+1. 原機填 `Ingest:ApiKey` 與 `Ingest:AllowedClientIps`（Edge 的 IP），回收集區。
+2. 架 Edge：搬 [J5](#j5-換角色時要跟著搬的設定) 的設定，`Ingest:ApiKey` 填同一把，`Ingest:BaseUrl` 指向原機。
+   Edge 連不到原機、要用拉取模式時：原機另填 `Ingest:EdgeBaseUrl` 並回收集區；Edge 填 `Ingest:Channel=Pull` 與
+   `Ingest:AllowedClientIps`（原機的 IP）。
+3. 改 webhook 入口指到 Edge，發一則測試訊息，在檢視端看到才繼續。
+4. 等原機的佇列歸零（檢視端設定頁「主機狀態」的佇列欄）→ 停原機集區 → 換成 `Core` 角色，**保留原本的
+   `ConnectionStrings`**，移除設定檔裡寫的 `Line:OutboundHere` → 啟動。佇列裡還有殘留時，`Core` 會在啟動後把它送完。
+
+### J7. Edge＋Core 併回 AllInOne
+
+1. 沿用原 `Core` 的設定檔，補上 [J5](#j5-換角色時要跟著搬的設定) 的設定。用 SQL Server 時加
+   `Database:SqliteFallback=false`，否則啟動時資料庫連不上會寫進本機的 SQLite。
+2. `Ingest:*` 全部保留（拉取模式包含 `Ingest:EdgeBaseUrl`），移除設定檔裡寫的 `Line:OutboundHere`，
+   不要帶入 `Ingest:Channel`。
+3. 停集區 → 換成 `AllInOne` 角色 → 啟動。
+4. 改 webhook 入口指到這台，發一則測試訊息。
+5. 等 Edge 的佇列歸零（「主機狀態」的佇列欄），並確認 Edge 的 log 沒有死信（dead-lettered）提醒 → 停用 Edge。
+
+---
+
 ## 常見部署錯誤
 
 | 症狀 | 原因 |
@@ -826,7 +924,7 @@ SQL Server 沒有這個問題，不需要對應的步驟。
 | 加密後訊息變亂碼／媒體全部消失 | 各主機的 `Encryption:Key` 不一致 |
 | 半夜的保留期清除／outbox 排空沒有動靜 | 應用程式集區被閒置逾時或固定間隔回收殺掉——確認 [Part D4](#d4-設定應用程式集區常駐執行重要容易漏掉) 的常駐設定有套用 |
 | Edge 端 log 出現找不到 events-batch（404）的警告 | Core 端還沒升級到支援批次端點，功能仍正常（自動退回逐筆模式），升級 Core 後警告會自動消失 |
-| 明明填了 SQL Server 連線字串，AllInOne 站台卻在用本機 SQLite | 啟動時 SQL Server 探測失敗，觸發了救場（`Database:SqliteFallback`，預設開啟）——看 log 裡的 Error 訊息找失敗原因，或打開檢視端設定頁「主機狀態」分頁看救援模式警告；修好 SQL Server 後重啟即可切回，見 [部署前要決定的三件事](#部署前要決定的三件事) |
+| 明明填了 SQL Server 連線字串，AllInOne 站台卻在用本機 SQLite | 啟動時 SQL Server 探測失敗，觸發了救場（`Database:SqliteFallback`，預設開啟）——看 log 裡的 Error 訊息找失敗原因，或打開檢視端設定頁「主機狀態」分頁看救援模式警告；修好 SQL Server 後重啟即可切回，見 [部署前要決定的事](#部署前要決定的事) |
 
 ---
 

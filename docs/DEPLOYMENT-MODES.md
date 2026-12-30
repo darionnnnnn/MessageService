@@ -17,11 +17,42 @@
 | `/api/ingest/*` | 視 `Ingest:ApiKey` 而定 | ✗ | 視 `Ingest:ApiKey` 而定 | ✗ | ✗ |
 | 檢視端 UI＋API | ✓ | ✗ | ✓（可用 `Viewer:Enabled=false` 關掉，三台拓撲用） | ✓ | ✗ |
 | 直連主資料庫 | ✓ | ✗ | ✓ | ✓ | ✗ |
-| 本機 outbox＋排空 | ✓ | ✓ | ✗（無 webhook，無事件可寫） | ✗ | ✗（零狀態，不緩衝） |
+| 本機 outbox＋排空 | ✓ | ✓ | 只在佇列檔存在時（送完換角色前殘留的訊息） | ✗ | ✗（零狀態，不緩衝） |
 | 保留期清除 | ✓ | ✗ | ✓ | ✗（即使直連資料庫也不跑，避免三台拓撲下跟 Core 搶著清同一張表） | ✗ |
 | 貼圖內容回填 | ✓ | ✗ | ✓ | ✗（同上：維護類背景工作只由一台負責。兩台同跑會撞唯一鍵，程式會逐筆補完該批未撞的部分，但那是白工） | ✗ |
 | `Line:OutboundHere` 預設 | `true` | `true` | `false` | `false` | `false`（不對外呼叫 LINE API） |
 | 落地方式 | outbox → `DirectIngestSink` | outbox → `HttpIngestSink` → 對方的 `/api/ingest/events(-batch)` | `IngestController` → `DirectIngestSink` | 不適用 | 不落地，只轉發 |
+
+### 前端與後端的分層
+
+```
+LINE ──▶ [nginx] ──▶ [EdgeProxy] ──▶ AllInOne
+                                 或  Edge ──▶ Core ──▶ [Viewer]
+內網使用者 ──▶ [nginx] ──▶ 檢視端（AllInOne／Core／Viewer）
+```
+
+中括號都是可省略的層，由四個互相獨立的選擇組成：
+
+| 選擇 | 選項 |
+|---|---|
+| 後端 | `AllInOne`；`AllInOne`＋`Viewer`；`Edge`＋`Core`；`Edge`＋`Core`＋`Viewer` |
+| webhook 前端 | 不加；`EdgeProxy`；nginx；nginx＋`EdgeProxy` |
+| LINE 對外請求 | 直連；經 `EdgeProxy`；經 nginx；經 nginx＋`EdgeProxy` |
+| 檢視端 | 直連；經 nginx |
+
+| 你的情況 | 建議的前端 |
+|---|---|
+| 主機本身有網域與憑證 | 不加 |
+| 公司已有對外的 IIS 與憑證 | `EdgeProxy` |
+| 想要獨立的對外入口主機 | nginx |
+| 已有 `EdgeProxy`，要再往前擋一層 | nginx＋`EdgeProxy` |
+
+不成立的組合：沒有 `AllInOne` 也沒有 `Edge`（沒人收 webhook）；`EdgeProxy` 放在檢視端前面（它不轉檢視端）；
+獨立 `Viewer` 搭配 SQLite（不能跨機共用）。**`Edge` 與 `Core` 之間一律直連**，不經任何代理。
+
+nginx 不是 `Deployment:Mode` 的一種，它不跑本專案的程式，安裝見
+[deploy/nginx/windows-install.md](../deploy/nginx/windows-install.md)。加上或拿掉任何一層的步驟見
+[DEPLOYMENT-GUIDE.md](DEPLOYMENT-GUIDE.md#part-j增減一層) 的 Part J。
 
 ### EdgeProxy：借用既有 HTTPS 入口
 
@@ -152,6 +183,13 @@ Edge 打 Core 的 `GET /api/ingest/profiles/stale`。**拉取方向（`Ingest:Ch
 | （無） | `Database:SqliteBusyTimeoutMs`／`ContentDownload:ClaimLeaseMinutes`／`ContentDownload:MaxPendingIdsPerScan` | 新增，說明見 README 設定表 |
 | （無） | `EdgeProxy:TargetBaseUrl`（必填）／`EdgeProxy:TimeoutSeconds`（預設 10） | 新增，只有 `Deployment:Mode=EdgeProxy` 會用到（見上方「EdgeProxy」） |
 | （無） | `Ingest:Channel`（預設 `Auto`）／`Ingest:EdgeBaseUrl`（預設空）／`Ingest:PullIntervalSeconds`／`Ingest:PullActivationSeconds`／`Ingest:PullFailureMaxBackoffSeconds`／`Ingest:PullStagingMaxBytes`／`Ingest:ChannelProbeIntervalMinutes` | 新增，通道方向相關；全部有預設值，不改設定即維持推送行為（見上方「通道方向」） |
+
+### 換成 Core 之後的佇列檔
+
+`Core` 不收 webhook，啟動時只檢查 `ConnectionStrings:Outbox` 指到的檔案（預設 `Db\outbox.db`）在不在：
+在就開啟它、把殘留的訊息送完，並在 log 記下筆數；不在就什麼都不做，也不會建立新檔。
+
+檔案存在時應用程式集區身分要能寫入它，檔案損毀或唯讀會讓站台啟動失敗。確定不需要的舊佇列檔，先移走再啟動。
 
 ## 通道方向：Edge↔Core 只需要開通單向防火牆
 
