@@ -44,17 +44,42 @@ public static class MessageServiceRequestPipelineExtensions
         }
 
         // 部署在反向代理後面時才需要開啟，讓下面的白名單中介層看到的是真實來源 IP 而非代理 IP。
-        // ASP.NET Core 的 ForwardedHeadersOptions 預設只信任 loopback 送來的轉發標頭——單開這個
-        // 開關不設 KnownProxies／KnownNetworks 等於沒開（中介層看到的仍是代理 IP，白名單全擋），
-        // 這正是之前留給「有真實需求再做」的坑，見 docs/POST-CONSOLIDATION-REVIEW-PLAN.md 批次B
-        if (app.Configuration.GetValue<bool>("UseForwardedHeaders"))
+        // ASP.NET Core 的 ForwardedHeadersOptions 預設只信任 loopback 送來的轉發標頭，代理在別台主機時
+        // 一定要列進 KnownProxies／KnownNetworks，因此開關沒寫時直接以清單有沒有值判斷
+        string[] ReadEntries(string key) => (app.Configuration.GetSection(key).Get<string[]>() ?? [])
+            .Where(entry => !string.IsNullOrWhiteSpace(entry))
+            .ToArray();
+        var knownProxies = ReadEntries("ForwardedHeaders:KnownProxies");
+        var knownNetworks = ReadEntries("ForwardedHeaders:KnownNetworks");
+        var hasProxyList = knownProxies.Length > 0 || knownNetworks.Length > 0;
+        var switchUnset = string.IsNullOrWhiteSpace(app.Configuration["UseForwardedHeaders"]);
+        var useForwardedHeaders = switchUnset ? hasProxyList : app.Configuration.GetValue<bool>("UseForwardedHeaders");
+
+        if (switchUnset && hasProxyList)
+        {
+            app.Logger.LogInformation(
+                "UseForwardedHeaders 沒有設定，但 ForwardedHeaders:KnownProxies／KnownNetworks 有值——啟用轉送標頭。");
+        }
+        else if (!useForwardedHeaders && hasProxyList)
+        {
+            app.Logger.LogWarning(
+                "UseForwardedHeaders 明確設為 false，ForwardedHeaders:KnownProxies／KnownNetworks 的內容不會生效。");
+        }
+        else if (useForwardedHeaders && !hasProxyList)
+        {
+            app.Logger.LogWarning(
+                "UseForwardedHeaders 已開啟，但 ForwardedHeaders:KnownProxies／KnownNetworks 都是空的——" +
+                "只信任本機的代理，其他主機送來的 X-Forwarded-For 會被忽略。" +
+                "代理在別台主機時，請把它的位址或網段填進其中一項。");
+        }
+
+        if (useForwardedHeaders)
         {
             var forwardedHeadersOptions = new ForwardedHeadersOptions
             {
                 ForwardedHeaders = ForwardedHeaders.XForwardedFor
             };
 
-            var knownProxies = app.Configuration.GetSection("ForwardedHeaders:KnownProxies").Get<string[]>() ?? [];
             foreach (var entry in knownProxies)
             {
                 if (!IPAddress.TryParse(entry, out var address))
@@ -66,7 +91,6 @@ public static class MessageServiceRequestPipelineExtensions
                 forwardedHeadersOptions.KnownProxies.Add(address);
             }
 
-            var knownNetworks = app.Configuration.GetSection("ForwardedHeaders:KnownNetworks").Get<string[]>() ?? [];
             foreach (var entry in knownNetworks)
             {
                 // System.Net.IPNetwork（KnownIPNetworks 用的型別）不是 ForwardedHeadersOptions.KnownNetworks
@@ -81,14 +105,6 @@ public static class MessageServiceRequestPipelineExtensions
                         "全為 0，例如 \"10.1.0.5/24\" 請改成 \"10.1.0.0/24\"（若只要允許單一位址則改成 \"10.1.0.5/32\"）。");
                 }
                 forwardedHeadersOptions.KnownIPNetworks.Add(network);
-            }
-
-            if (forwardedHeadersOptions.KnownProxies.Count == 0 && forwardedHeadersOptions.KnownIPNetworks.Count == 0)
-            {
-                app.Logger.LogWarning(
-                    "UseForwardedHeaders 已開啟，但 ForwardedHeaders:KnownProxies／KnownNetworks 都是空的——" +
-                    "ASP.NET Core 預設只信任 loopback，上游代理送來的 X-Forwarded-For 會被忽略，此開關目前等於沒開。" +
-                    "請設定其中一項為實際反向代理的位址或網段。");
             }
 
             app.UseForwardedHeaders(forwardedHeadersOptions);
@@ -106,7 +122,7 @@ public static class MessageServiceRequestPipelineExtensions
                     && !context.Request.Path.StartsWithSegments("/api/edge")
                     && !context.Request.Path.StartsWithSegments("/healthz"),
                 viewerPipeline => viewerPipeline.UseMiddleware<IpAllowlistMiddleware>(
-                    new IpAllowlistOptions("Viewer:AllowedClientIps", "viewer")));
+                    new IpAllowlistOptions("Viewer:AllowedClientIps", "viewer", IsViewerAllowlist: true)));
         }
 
         // 要包住後面所有中介層與 controller，才能攔到它們拋出的請求取消例外
@@ -128,7 +144,7 @@ public static class MessageServiceRequestPipelineExtensions
                 ingestPipeline =>
                 {
                     ingestPipeline.UseMiddleware<IpAllowlistMiddleware>(
-                        new IpAllowlistOptions("Ingest:AllowedClientIps", "ingest"));
+                        new IpAllowlistOptions("Ingest:AllowedClientIps", "ingest", IsViewerAllowlist: false));
                     ingestPipeline.UseMiddleware<IngestApiKeyMiddleware>();
                 });
         }
@@ -140,7 +156,7 @@ public static class MessageServiceRequestPipelineExtensions
                 edgePipeline =>
                 {
                     edgePipeline.UseMiddleware<IpAllowlistMiddleware>(
-                        new IpAllowlistOptions("Ingest:AllowedClientIps", "edge"));
+                        new IpAllowlistOptions("Ingest:AllowedClientIps", "edge", IsViewerAllowlist: false));
                     edgePipeline.UseMiddleware<IngestApiKeyMiddleware>();
                 });
         }
@@ -160,7 +176,7 @@ public static class MessageServiceRequestPipelineExtensions
             app.UseWhen(
                 context => context.Request.Path.StartsWithSegments("/edge-admin"),
                 adminPipeline => adminPipeline.UseMiddleware<IpAllowlistMiddleware>(
-                    new IpAllowlistOptions("EdgeAdmin:AllowedClientIps", "edge-admin")));
+                    new IpAllowlistOptions("EdgeAdmin:AllowedClientIps", "edge-admin", IsViewerAllowlist: false)));
         }
 
         if (deploymentMode is DeploymentMode.EdgeProxy)
@@ -168,14 +184,14 @@ public static class MessageServiceRequestPipelineExtensions
             app.UseWhen(
                 context => context.Request.Path.StartsWithSegments("/proxy-admin"),
                 proxyAdminPipeline => proxyAdminPipeline.UseMiddleware<IpAllowlistMiddleware>(
-                    new IpAllowlistOptions("EdgeProxy:AllowedClientIps", "proxy-admin")));
+                    new IpAllowlistOptions("EdgeProxy:AllowedClientIps", "proxy-admin", IsViewerAllowlist: false)));
 
             app.UseWhen(
                 context => context.Request.Path.StartsWithSegments("/line"),
                 lineProxyPipeline =>
                 {
                     lineProxyPipeline.UseMiddleware<IpAllowlistMiddleware>(
-                        new IpAllowlistOptions("EdgeProxy:AllowedClientIps", "line-proxy"));
+                        new IpAllowlistOptions("EdgeProxy:AllowedClientIps", "line-proxy", IsViewerAllowlist: false));
                     lineProxyPipeline.UseMiddleware<EdgeProxyLineForwarder>();
                 });
 
