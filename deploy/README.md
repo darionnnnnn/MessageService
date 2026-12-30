@@ -31,3 +31,13 @@ JSON，不是格式錯誤。編輯器或 JSON 驗證工具可能會標紅，請�
 固定間隔回收把背景服務（保留期清除、貼圖內容回填、outbox 排空、媒體下載、頭貼刷新、主機心跳）殺掉。
 用法見指令稿內的 `.EXAMPLE`。`EdgeProxy` 通常部署成既有站台底下的一個 application，要多帶 `-ApplicationPath "/別名"` 讓設定落在該 application 上（見 `docs/DEPLOYMENT-GUIDE.md` 的 D4／E1c）。這是 applicationHost.config 層級的設定，進不了專案裡的 `web.config`，
 只能用這支指令稿或 IIS 管理員手動設定固化下來。
+
+## nginx/
+
+選用的對外前端主機，可以放在 webhook、LINE 對外請求與檢視端前面，每一層都能單獨開關。
+
+| 項目 | 用途 |
+|---|---|
+| `windows-install.md` | 在 Windows 安裝、常駐與日常操作的完整指令 |
+| `conf/` | 設定檔。複製到主機後只需要改 `conf/ms/site.conf`（由 `site.conf.example` 複製而來） |
+| `test/` | 改過 `conf/` 之後的檢查：`run.ps1` 在 Windows 測試機一次跑完，全部通過時結束碼 0 |

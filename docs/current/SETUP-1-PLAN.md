@@ -3,7 +3,7 @@
 > 狀態：**實作中**（2026-12-31 開工）。進度見〈執行紀錄〉。
 > 基準：`master`＝`dev`＝`9d5b508`。實作分支 `feature/setup-1-impl`（從 `dev` 開，帶入 `feature/setup-1` 的規劃文件）。
 > 合併紀律：本輪**只有使用者明說合併才合併**，完工後停在本分支等指示。
-> 附件：[SETUP-1-nginx/](SETUP-1-nginx/)（nginx 樣板、[Windows 安裝說明](SETUP-1-nginx/windows-install.md)、可重跑的檢查），都已在 Windows 實測。
+> 附件：[deploy/nginx/](../../deploy/nginx/)（nginx 樣板、[Windows 安裝說明](../../deploy/nginx/windows-install.md)、可重跑的檢查），都已在 Windows 實測。
 
 ## 結論摘要
 
@@ -466,7 +466,7 @@ nginx 不是新的 `Deployment:Mode`，它不跑本專案的程式。
 
 ### D2. 樣板 `deploy/nginx/`
 
-由附件搬入。`site.conf` 是唯一要改的檔案，每一層是一行 `include`，**預設只開 webhook**。
+`site.conf` 是唯一要改的檔案，每一層是一行 `include`，**預設只開 webhook**。
 repo 裡放的是 `site.conf.example`，安裝時複製成 `site.conf`，日後更新樣板就不會蓋掉使用者的設定。
 
 | 檔案 | 層 |
@@ -508,7 +508,7 @@ Edge 設定頁靠 `/proxy-admin/errors` 判斷代理是否可用。nginx 直接�
 
 ### D4. 在 Windows 上常駐
 
-完整指令在 [windows-install.md](SETUP-1-nginx/windows-install.md)，逐段照貼就能裝好（已實測）。定稿時搬進部署指南。
+完整指令在 [windows-install.md](../../deploy/nginx/windows-install.md)，逐段照貼就能裝好（已實測）。它跟樣板放在一起，部署指南以連結帶過，不重複寫一份。
 用 Windows 內建的工作排程器，不需要第三方工具：
 
 | 工作 | 執行帳號 | 用途 |
