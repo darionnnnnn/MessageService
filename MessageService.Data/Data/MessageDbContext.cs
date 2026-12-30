@@ -51,6 +51,7 @@ public class MessageDbContext(DbContextOptions options, FieldCipher? cipher = nu
     public DbSet<UserAlias> UserAliases => Set<UserAlias>();
     public DbSet<AnonymousIdentity> AnonymousIdentities => Set<AnonymousIdentity>();
     public DbSet<HostHeartbeat> HostHeartbeats => Set<HostHeartbeat>();
+    public DbSet<PendingMessageChange> PendingMessageChanges => Set<PendingMessageChange>();
 
     protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder) =>
         optionsBuilder.ReplaceService<IModelCacheKeyFactory, MessageDbContextModelCacheKeyFactory>();
@@ -74,6 +75,7 @@ public class MessageDbContext(DbContextOptions options, FieldCipher? cipher = nu
 
             entity.HasIndex(m => new { m.GroupId, m.Id }); // 未讀數／afterId／beforeId／hasMore
             entity.HasIndex(m => new { m.GroupId, m.EventTimestamp }); // 天數視窗／aroundId
+            entity.HasIndex(m => new { m.GroupId, m.ChangeSeq }); // 取變更過的訊息、算下一個流水號
 
             // 貼圖回填服務用 MessageType == "sticker" 過濾，篩選索引只蓋貼圖訊息。
             // 查詢端的述詞要維持字面值 "sticker"：改成變數或常數欄位會被 EF 參數化，
@@ -184,6 +186,13 @@ public class MessageDbContext(DbContextOptions options, FieldCipher? cipher = nu
             entity.Property(h => h.MachineName).HasMaxLength(128);
         });
 
+        modelBuilder.Entity<PendingMessageChange>(entity =>
+        {
+            entity.Property(p => p.GroupId).HasMaxLength(64);
+            entity.Property(p => p.LineMessageId).HasMaxLength(64);
+            entity.HasIndex(p => new { p.GroupId, p.LineMessageId, p.Kind }).IsUnique();
+        });
+
         // SQLite only supports equality on DateTimeOffset, not <, > comparisons — needed for
         // retention cleanup's and profile cache staleness date-range queries. SQL Server keeps the
         // native datetimeoffset column since it supports range comparisons natively and other tools
@@ -192,6 +201,18 @@ public class MessageDbContext(DbContextOptions options, FieldCipher? cipher = nu
         {
             modelBuilder.Entity<GroupMessage>()
                 .Property(m => m.EventTimestamp)
+                .HasConversion(new DateTimeOffsetToBinaryConverter());
+            modelBuilder.Entity<GroupMessage>()
+                .Property(m => m.UnsentAt)
+                .HasConversion(new DateTimeOffsetToBinaryConverter());
+            modelBuilder.Entity<GroupMessage>()
+                .Property(m => m.EditedAt)
+                .HasConversion(new DateTimeOffsetToBinaryConverter());
+            modelBuilder.Entity<PendingMessageChange>()
+                .Property(p => p.EventTimestamp)
+                .HasConversion(new DateTimeOffsetToBinaryConverter());
+            modelBuilder.Entity<PendingMessageChange>()
+                .Property(p => p.ReceivedAt)
                 .HasConversion(new DateTimeOffsetToBinaryConverter());
             modelBuilder.Entity<Group>()
                 .Property(g => g.UpdatedAt)
@@ -233,6 +254,7 @@ public class MessageDbContext(DbContextOptions options, FieldCipher? cipher = nu
             v => cipher.Decrypt(v));
 
         modelBuilder.Entity<GroupMessage>().Property(m => m.Text).HasConversion(nullableConverter);
+        modelBuilder.Entity<PendingMessageChange>().Property(p => p.Text).HasConversion(nullableConverter);
         modelBuilder.Entity<MessageContent>().Property(c => c.FileName).HasConversion(nullableConverter);
         modelBuilder.Entity<Group>().Property(g => g.GroupName).HasConversion(nullableConverter);
         modelBuilder.Entity<Group>().Property(g => g.PictureUrl).HasConversion(nullableConverter);

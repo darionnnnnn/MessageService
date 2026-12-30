@@ -57,6 +57,11 @@ public class LegacySqliteBaselinerTests : IDisposable
             DROP TABLE GroupPictures;
             DROP TABLE GroupMemberPictures;
             DROP TABLE MessageContentBlobs;
+            DROP TABLE PendingMessageChanges;
+            DROP INDEX IX_GroupMessages_GroupId_ChangeSeq;
+            ALTER TABLE GroupMessages DROP COLUMN ChangeSeq;
+            ALTER TABLE GroupMessages DROP COLUMN EditedAt;
+            ALTER TABLE GroupMessages DROP COLUMN UnsentAt;
             ALTER TABLE GroupMessages DROP COLUMN StickerId;
             ALTER TABLE GroupMessages DROP COLUMN PackageId;
             ALTER TABLE MessageContents DROP COLUMN FailedAttempts;
@@ -138,8 +143,10 @@ public class LegacySqliteBaselinerTests : IDisposable
 
         LegacySqliteBaseliner.EnsureBaseline(ConnectionString, NullLogger.Instance);
 
-        var options = new DbContextOptionsBuilder<MessageDbContext>().UseSqlite(ConnectionString).Options;
-        using var dbContext = new MessageDbContext(options);
+        // 橋接只補到 InitialCreate，之後的欄位由 Migrate() 接手，跟啟動流程一樣
+        var options = new DbContextOptionsBuilder<SqliteMessageDbContext>().UseSqlite(ConnectionString).Options;
+        using var dbContext = new SqliteMessageDbContext(options);
+        dbContext.Database.Migrate();
         var message = Assert.Single(dbContext.GroupMessages);
         Assert.Equal("evt-legacy-1", message.WebhookEventId);
         Assert.Equal("既有訊息", message.Text);

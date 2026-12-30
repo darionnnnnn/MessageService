@@ -15,7 +15,7 @@ namespace MessageService.Data.Migrations.Sqlite
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
 #pragma warning disable 612, 618
-            modelBuilder.HasAnnotation("ProductVersion", "10.0.10");
+            modelBuilder.HasAnnotation("ProductVersion", "10.0.16");
 
             modelBuilder.Entity("MessageService.Models.AnonymousIdentity", b =>
                 {
@@ -135,6 +135,12 @@ namespace MessageService.Data.Migrations.Sqlite
                         .ValueGeneratedOnAdd()
                         .HasColumnType("INTEGER");
 
+                    b.Property<long?>("ChangeSeq")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long?>("EditedAt")
+                        .HasColumnType("INTEGER");
+
                     b.Property<long>("EventTimestamp")
                         .HasColumnType("INTEGER");
 
@@ -164,6 +170,9 @@ namespace MessageService.Data.Migrations.Sqlite
                     b.Property<string>("Text")
                         .HasColumnType("TEXT");
 
+                    b.Property<long?>("UnsentAt")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("UserId")
                         .HasMaxLength(64)
                         .HasColumnType("TEXT");
@@ -179,6 +188,8 @@ namespace MessageService.Data.Migrations.Sqlite
 
                     b.HasIndex("WebhookEventId")
                         .IsUnique();
+
+                    b.HasIndex("GroupId", "ChangeSeq");
 
                     b.HasIndex("GroupId", "EventTimestamp");
 
@@ -199,44 +210,6 @@ namespace MessageService.Data.Migrations.Sqlite
                     b.HasKey("GroupId");
 
                     b.ToTable("GroupPictures");
-                });
-
-            modelBuilder.Entity("MessageService.Models.ViewerRule", b =>
-                {
-                    b.Property<int>("Id")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("INTEGER");
-
-                    b.Property<bool>("ApplyToAllGroups")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<string>("Keyword")
-                        .HasColumnType("TEXT");
-
-                    b.Property<int>("Kind")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<string>("UserId")
-                        .HasColumnType("TEXT");
-
-                    b.HasKey("Id");
-
-                    b.HasIndex("Kind");
-
-                    b.ToTable("ViewerRules");
-                });
-
-            modelBuilder.Entity("MessageService.Models.ViewerRuleGroup", b =>
-                {
-                    b.Property<int>("ViewerRuleId")
-                        .HasColumnType("INTEGER");
-
-                    b.Property<string>("GroupId")
-                        .HasColumnType("TEXT");
-
-                    b.HasKey("ViewerRuleId", "GroupId");
-
-                    b.ToTable("ViewerRuleGroups");
                 });
 
             modelBuilder.Entity("MessageService.Models.HostHeartbeat", b =>
@@ -370,6 +343,42 @@ namespace MessageService.Data.Migrations.Sqlite
                     b.ToTable("MessageContentBlobs");
                 });
 
+            modelBuilder.Entity("MessageService.Models.PendingMessageChange", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<long>("EventTimestamp")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("GroupId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Kind")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("LineMessageId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<long>("ReceivedAt")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Text")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("GroupId", "LineMessageId", "Kind")
+                        .IsUnique();
+
+                    b.ToTable("PendingMessageChanges");
+                });
+
             modelBuilder.Entity("MessageService.Models.UserAlias", b =>
                 {
                     b.Property<string>("UserId")
@@ -382,6 +391,44 @@ namespace MessageService.Data.Migrations.Sqlite
                     b.HasKey("UserId");
 
                     b.ToTable("UserAliases");
+                });
+
+            modelBuilder.Entity("MessageService.Models.ViewerRule", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("ApplyToAllGroups")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("Keyword")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Kind")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("UserId")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Kind");
+
+                    b.ToTable("ViewerRules");
+                });
+
+            modelBuilder.Entity("MessageService.Models.ViewerRuleGroup", b =>
+                {
+                    b.Property<int>("ViewerRuleId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("GroupId")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("ViewerRuleId", "GroupId");
+
+                    b.ToTable("ViewerRuleGroups");
                 });
 
             modelBuilder.Entity("MessageService.Models.ViewerSettings", b =>
@@ -447,17 +494,6 @@ namespace MessageService.Data.Migrations.Sqlite
                     b.Navigation("Group");
                 });
 
-            modelBuilder.Entity("MessageService.Models.ViewerRuleGroup", b =>
-                {
-                    b.HasOne("MessageService.Models.ViewerRule", "ViewerRule")
-                        .WithMany("Groups")
-                        .HasForeignKey("ViewerRuleId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
-
-                    b.Navigation("ViewerRule");
-                });
-
             modelBuilder.Entity("MessageService.Models.MaskKeywordGroup", b =>
                 {
                     b.HasOne("MessageService.Models.MaskKeyword", "MaskKeyword")
@@ -491,6 +527,17 @@ namespace MessageService.Data.Migrations.Sqlite
                     b.Navigation("MessageContent");
                 });
 
+            modelBuilder.Entity("MessageService.Models.ViewerRuleGroup", b =>
+                {
+                    b.HasOne("MessageService.Models.ViewerRule", "ViewerRule")
+                        .WithMany("Groups")
+                        .HasForeignKey("ViewerRuleId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("ViewerRule");
+                });
+
             modelBuilder.Entity("MessageService.Models.Group", b =>
                 {
                     b.Navigation("Picture");
@@ -506,11 +553,6 @@ namespace MessageService.Data.Migrations.Sqlite
                     b.Navigation("Content");
                 });
 
-            modelBuilder.Entity("MessageService.Models.ViewerRule", b =>
-                {
-                    b.Navigation("Groups");
-                });
-
             modelBuilder.Entity("MessageService.Models.MaskKeyword", b =>
                 {
                     b.Navigation("Groups");
@@ -519,6 +561,11 @@ namespace MessageService.Data.Migrations.Sqlite
             modelBuilder.Entity("MessageService.Models.MessageContent", b =>
                 {
                     b.Navigation("Blob");
+                });
+
+            modelBuilder.Entity("MessageService.Models.ViewerRule", b =>
+                {
+                    b.Navigation("Groups");
                 });
 #pragma warning restore 612, 618
         }

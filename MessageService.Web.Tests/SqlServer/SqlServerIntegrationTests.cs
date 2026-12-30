@@ -77,6 +77,30 @@ public class SqlServerIntegrationTests : IDisposable
     }
 
     [SqlServerFact]
+    public async Task MessageChanges_UpgradeFromPreviousVersion_KeepsMessages()
+    {
+        await using var dbContext = CreateDbContext();
+        var migrator = dbContext.GetService<IMigrator>();
+        var migrations = dbContext.Database.GetMigrations().ToList();
+        var messageChanges = migrations.FindIndex(m => m.EndsWith("_AddMessageChanges", StringComparison.Ordinal));
+
+        await migrator.MigrateAsync(migrations[messageChanges - 1]);
+        await dbContext.Database.ExecuteSqlRawAsync("""
+            INSERT INTO GroupMessages (WebhookEventId, LineMessageId, GroupId, MessageType, Text, EventTimestamp, ReceivedAt)
+            VALUES (N'evt-old', N'line-old', N'G-OLD', N'text', N'升級前的訊息', '2026-08-17T00:00:00+08:00', '2026-08-17T00:00:01+08:00')
+            """);
+        await migrator.MigrateAsync();
+
+        var message = Assert.Single(await dbContext.GroupMessages.AsNoTracking().ToListAsync());
+        Assert.Equal("升級前的訊息", message.Text);
+        Assert.Equal(new DateTimeOffset(2026, 8, 17, 0, 0, 0, TimeSpan.FromHours(8)), message.EventTimestamp);
+        Assert.Null(message.UnsentAt);
+        Assert.Null(message.EditedAt);
+        Assert.Null(message.ChangeSeq);
+        Assert.Empty(await dbContext.PendingMessageChanges.ToListAsync());
+    }
+
+    [SqlServerFact]
     public async Task MigrateDownThenUp_BothSucceed()
     {
         await using var dbContext = CreateDbContext();
