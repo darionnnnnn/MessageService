@@ -184,14 +184,14 @@ EF Core 對 SQL Server 直接拒絕執行，後面 18 個都跑不到。這份 m
 **會受影響的人**
 - 把後綴檔放在專案目錄、靠 publish 帶到主機的人：全新主機會啟動失敗，原因由 A7 寫進 log。
 - 用同步刪除方式發佈的人（robocopy `/MIR` 之類）：成品裡不再有設定檔，**主機上那份會被當成多餘檔案刪掉**。
-  指南要寫明先備份，並加上 `/XF appsettings.Production*.json /XD Db`。
+  指南要寫明先備份，並加上 `/XF appsettings.Production*.json /XD Db logs`。
 
 | 怎麼測 | 通過條件 | 環境 |
 |---|---|---|
 | 🔴 `git check-ignore -v` 測五種後綴檔與 `edge-settings.dat` | 全部命中；`deploy/` 五份樣板不命中 | Mac |
 | 🔴 副本放入五種後綴檔後 publish，搜尋成品 | 沒有 `appsettings.Production*`、`appsettings.Development.json` | Mac |
 | 同上，另放入 `Db/edge-settings.dat` | 成品沒有 `Db/`（現在就不會進成品，保護既有行為） | Mac |
-| 搜尋 repo 內的 `/Users/` 絕對路徑 | 0 筆 | Mac |
+| 搜尋程式與設定檔裡的個人絕對路徑（`Users\` 與 `/Users/`） | 0 筆 | Mac |
 | 照指南的 robocopy 參數重佈一次 | 主機上的設定檔與 `Db` 都還在 | VM |
 
 ### A2. 有弱點的相依套件
@@ -937,6 +937,8 @@ LINE 上游用本機假伺服器代替，沒有連到真正的 LINE。測試內�
 | 段落 | 執行者 | 驗收 | 落差與處置 |
 |---|---|---|---|
 | A0 | 主代理 | 守門測試：修正前 24 項只有第 4 個 migration 失敗，修正後 24／24。真 SQL Server 的 5 個案例由 CI 執行 | CI 從 Linux 容器改用 Windows 主機內建的 LocalDB：不需要密碼，也不必接受容器的授權條款 |
+| A1 | 主代理 | 改前五種後綴檔與 `edge-settings.dat` 都沒被忽略，改後全部命中、`deploy/` 樣板不受影響；副本放入六份設定檔與 `Db/` 後 publish，成品只有 `appsettings.json` | 開發用設定檔的資料庫路徑改成 `../messages.db`，與原本指到的位置相同。robocopy 於批次 A 收尾時在 VM 驗 |
+| A2 | 主代理 | 改前列出 2 筆弱點，改後整個方案 0 筆 | 上游 EF Core 10.0.16 已換掉有弱點的版本，所以升 EF Core，沒有另外釘版本；`SQLitePCLRaw` 的舊釘選擋住升級，一併移除（由 EF Core 帶入 2.1.14） |
 
 ## 體檢交接
 

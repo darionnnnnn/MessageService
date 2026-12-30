@@ -14,7 +14,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.10">
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.16">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
@@ -27,11 +27,11 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- appsettings.Production.json 絕不進版控（見 .gitignore）、也絕不該被 publish 打包進去——
-         它只活在站台目錄，內容含明文機密，理當隨每台主機各自維護。萬一有人在專案資料夾裡
-         放了這個檔案測試（例如想在本機模擬 Production 設定），SDK 預設會把任何符合
-         appsettings*.json 的檔案自動當內容項目打包，這裡明確排除避免不小心把它發布出去。 -->
-    <Content Remove="appsettings.Production.json" />
+    <!-- 站台設定檔（含 appsettings.Production.<模式>.json）與 Db\ 只活在各主機的站台目錄，內容有明文機密，
+         絕不進版控（見 .gitignore）也不進成品。SDK 預設會把 appsettings*.json 全部打包，這裡明確排除；
+         appsettings.Development.json 是開發機專用，部署環境用不到。 -->
+    <Content Remove="appsettings.Production*.json;appsettings.Development.json;Db\**" />
+    <None Include="appsettings.Development.json" />
   </ItemGroup>
 
 </Project>

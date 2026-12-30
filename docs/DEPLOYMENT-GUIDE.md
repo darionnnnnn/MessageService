@@ -96,11 +96,15 @@ dotnet publish MessageService.Web -c Release -o C:\Deploy\MessageService
 
 每台主機都用**同一份成品**，差別只在站台目錄下各自的站台設定檔。
 
-> **重佈方式注意**：SQLite 資料庫檔案預設放在站台目錄下的 `Db\` 子資料夾。上面這種
-> `dotnet publish -o` 覆蓋式重佈只覆蓋程式檔、不刪多餘檔案，`Db\` 與
-> `appsettings.Production.json` 都安全；但「先清空目錄再放新版」的重佈方式
-> （robocopy `/MIR`、Web Deploy 同步刪除、砍資料夾重解壓）會把 `Db\` 連同所有訊息
-> 一起清掉——用這類方式的話，請先照 [D3](#d3-資料夾權限) 的說明把資料庫搬到站台目錄以外。
+> **重佈方式注意**：成品不含任何站台設定檔與 `Db\`，這些只存在於各主機的站台目錄。
+> 上面這種 `dotnet publish -o` 覆蓋式重佈只覆蓋程式檔、不刪多餘檔案，兩者都安全。
+> 「讓目標跟成品一模一樣」的同步方式會把它們當成多餘檔案**刪掉**，用之前先備份站台目錄，並且：
+> - robocopy `/MIR` 要加排除：
+>   ```powershell
+>   robocopy C:\Deploy\MessageService <站台目錄> /MIR /XF appsettings.Production*.json /XD Db logs
+>   ```
+> - Web Deploy 同步刪除、砍資料夾重解壓沒有等效的保護，請改用覆蓋式重佈；
+>   要堅持使用，就先照 [D3](#d3-資料夾權限) 把資料庫搬到站台目錄以外，設定檔重佈後自行放回。
 
 ---
 
@@ -675,7 +679,7 @@ LINE redelivery 補送（轉換時段建議挑訊息量低的時候）。
       `appsettings.Production.json` 還在、內容沒被覆蓋，**且 `Db\messages.db`／
       `Db\outbox.db`（或你改指到的絕對路徑）也還在、資料沒有遺失**——「先清空目錄再放
       新版」的重佈方式（robocopy `/MIR`、Web Deploy 同步刪除、砍資料夾重解壓）預設會把
-      `Db\` 一起清掉，若你用這種方式，請先照 D3 的說明把資料庫搬到站台目錄以外
+      `Db\` 與設定檔一起清掉，排除參數見 [Part B](#part-b發布程式) 的「重佈方式注意」
 - [ ] （拆機模式）設定頁「主機狀態」區塊看得到 Edge 主機那一列（由 Core 代寫，見
       `POST /api/ingest/heartbeat`），且 outbox 積壓數是 0 或很快歸零
 - [ ] （多台直連資料庫）設定頁「主機狀態」區塊裡各主機的「加密金鑰指紋」欄位一致
