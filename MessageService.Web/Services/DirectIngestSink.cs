@@ -17,6 +17,7 @@ namespace MessageService.Services;
 /// 才浮現的問題，見 docs/DEPLOYMENT-MODES.md 的相關設計決策。</summary>
 public class DirectIngestSink(
     MessageDbContext dbContext,
+    MessageChangeApplier changeApplier,
     ILogger<DirectIngestSink> logger) : IIngestSink
 {
     public async Task<IngestResult> SubmitAsync(IngestEnvelope envelope, CancellationToken cancellationToken)
@@ -36,6 +37,7 @@ public class DirectIngestSink(
         if (existing is not null)
         {
             logger.LogInformation("Skipping duplicate webhook event {WebhookEventId}", envelope.WebhookEventId);
+            await ApplyPendingChangesAsync(envelope, cancellationToken);
             return new IngestResult(existing.ContentId);
         }
 
@@ -87,6 +89,7 @@ public class DirectIngestSink(
                 // 回傳既有那筆的 ContentId（理由同上面的預查）。
                 // 後者若有 Pending 內容，這次不會補入列，由下次服務重啟的啟動接續撈回
                 logger.LogInformation(ex, "Webhook event {WebhookEventId} already persisted, treating as duplicate", envelope.WebhookEventId);
+                await ApplyPendingChangesAsync(envelope, cancellationToken);
                 return new IngestResult(saved.ContentId);
             }
 
@@ -102,8 +105,28 @@ public class DirectIngestSink(
             groupMessage.Content is null ? "" : " (has pending content)");
 
         await TrackGroupLastMessageAsync(groupMessage, cancellationToken);
+        await ApplyPendingChangesAsync(envelope, cancellationToken);
 
         return new IngestResult(groupMessage.Content?.Id);
+    }
+
+    /// <summary>收回或編輯可能比原訊息早到。套用失敗不可擋住一般訊息：暫存還在，
+    /// 由每日清理補套用。</summary>
+    private async Task ApplyPendingChangesAsync(IngestEnvelope envelope, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await changeApplier.ApplyAsync(envelope.GroupId, envelope.LineMessageId, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to apply pending changes for message {LineMessageId} in group {GroupId}",
+                envelope.LineMessageId, envelope.GroupId);
+        }
     }
 
     /// <summary>側欄反正規化（見 GroupLastMessageTracker）：獨立於訊息本身的 SaveChanges，

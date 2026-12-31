@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using MessageService.Data;
 using MessageService.Models;
+using MessageService.Services;
 using MessageService.Tests.TestSupport;
 using MessageService.Web.Dtos;
 using Microsoft.AspNetCore.Hosting;
@@ -14,6 +15,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace MessageService.Web.Tests.SqlServer;
 
@@ -99,6 +101,65 @@ public class SqlServerIntegrationTests : IDisposable
         Assert.Null(message.ChangeSeq);
         Assert.Empty(await dbContext.PendingMessageChanges.ToListAsync());
     }
+
+    [SqlServerFact]
+    public async Task MessageChanges_UnsendBeforeOrAfterMessage_SameResultAndChangeSeqIncreases()
+    {
+        await using var dbContext = CreateDbContext();
+        await dbContext.Database.MigrateAsync();
+        var applier = CreateApplier(dbContext);
+        var sink = new DirectIngestSink(dbContext, applier, NullLogger<DirectIngestSink>.Instance);
+        var unsentAt = new DateTimeOffset(2026, 8, 17, 1, 0, 0, TimeSpan.Zero);
+        SideEvent Unsend(string lineMessageId) =>
+            new(SideEvent.UnsendKind, $"unsend-{lineMessageId}", GroupId, lineMessageId, unsentAt, null);
+
+        // 原訊息先到
+        await sink.SubmitAsync(Envelope("m-message-first"), CancellationToken.None);
+        await applier.SubmitAsync(Unsend("m-message-first"), CancellationToken.None);
+        // 收回先到
+        await applier.SubmitAsync(Unsend("m-unsend-first"), CancellationToken.None);
+        Assert.Equal(1, await dbContext.PendingMessageChanges.CountAsync());
+        await sink.SubmitAsync(Envelope("m-unsend-first"), CancellationToken.None);
+
+        var messages = await dbContext.GroupMessages.AsNoTracking().OrderBy(m => m.Id).ToListAsync();
+        Assert.Equal(2, messages.Count);
+        Assert.All(messages, m =>
+        {
+            Assert.Equal(unsentAt, m.UnsentAt);
+            Assert.Equal("原本的文字", m.Text);
+        });
+        Assert.Equal([1L, 2L], messages.Select(m => m.ChangeSeq!.Value));
+        Assert.Empty(await dbContext.PendingMessageChanges.ToListAsync());
+    }
+
+    [SqlServerFact]
+    public async Task MessageChanges_Edit_UpdatesTextAndSkipsOlderEdit()
+    {
+        await using var dbContext = CreateDbContext();
+        await dbContext.Database.MigrateAsync();
+        var applier = CreateApplier(dbContext);
+        var sink = new DirectIngestSink(dbContext, applier, NullLogger<DirectIngestSink>.Instance);
+        var editedAt = new DateTimeOffset(2026, 8, 17, 1, 0, 0, TimeSpan.Zero);
+        SideEvent Edit(string text, DateTimeOffset timestamp) =>
+            new(SideEvent.EditKind, $"edit-{timestamp:O}", GroupId, "m-edit", timestamp, text);
+
+        await sink.SubmitAsync(Envelope("m-edit"), CancellationToken.None);
+        await applier.SubmitAsync(Edit("編輯後的文字", editedAt), CancellationToken.None);
+        await applier.SubmitAsync(Edit("較舊的文字", editedAt.AddMinutes(-1)), CancellationToken.None);
+
+        var message = Assert.Single(await dbContext.GroupMessages.AsNoTracking().ToListAsync());
+        Assert.Equal("編輯後的文字", message.Text);
+        Assert.Equal(editedAt, message.EditedAt);
+        Assert.Equal(1, message.ChangeSeq);
+        Assert.Empty(await dbContext.PendingMessageChanges.ToListAsync());
+    }
+
+    private static MessageChangeApplier CreateApplier(MessageDbContext dbContext) =>
+        new(dbContext, TimeProvider.System, NullLogger<MessageChangeApplier>.Instance);
+
+    private static IngestEnvelope Envelope(string lineMessageId) =>
+        new($"evt-{lineMessageId}", lineMessageId, GroupId, "U-SQLSERVER", "text", "原本的文字", null, null,
+            DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, false, null);
 
     [SqlServerFact]
     public async Task MigrateDownThenUp_BothSucceed()

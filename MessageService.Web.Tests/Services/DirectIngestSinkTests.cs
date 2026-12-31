@@ -26,7 +26,7 @@ public class DirectIngestSinkTests : IDisposable
         var options = new DbContextOptionsBuilder<MessageDbContext>().UseSqlite(_connection).Options;
         _dbContext = new MessageDbContext(options);
         _dbContext.Database.EnsureCreated();
-        _sink = new DirectIngestSink(_dbContext, NullLogger<DirectIngestSink>.Instance);
+        _sink = new DirectIngestSink(_dbContext, new MessageChangeApplier(_dbContext, TimeProvider.System, NullLogger<MessageChangeApplier>.Instance), NullLogger<DirectIngestSink>.Instance);
     }
 
     public void Dispose()
@@ -191,7 +191,7 @@ public class DirectIngestSinkTests : IDisposable
             .AddInterceptors(interceptor)
             .Options;
         var dbContext = new MessageDbContext(options);
-        var sink = new DirectIngestSink(dbContext, NullLogger<DirectIngestSink>.Instance);
+        var sink = new DirectIngestSink(dbContext, new MessageChangeApplier(dbContext, TimeProvider.System, NullLogger<MessageChangeApplier>.Instance), NullLogger<DirectIngestSink>.Instance);
         return (sink, dbContext, interceptor);
     }
 

@@ -50,7 +50,7 @@ public class GroupDeletionService(
         return new GroupMessageDeletionResult(messageCount);
     }
 
-    /// <summary>刪除指定群組本體及其所有相關資料（歷史訊息、成員快取、匿名代號、關鍵字遮蔽範圍列）。</summary>
+    /// <summary>刪除指定群組本體及其所有相關資料（歷史訊息、成員快取、匿名代號、關鍵字遮蔽範圍列、尚未套用的收回與編輯）。</summary>
     public async Task<GroupDeletionResult?> DeleteGroupAsync(string groupId, CancellationToken ct)
     {
         var exists = await dbContext.Groups.AnyAsync(g => g.GroupId == groupId, ct);
@@ -60,6 +60,10 @@ public class GroupDeletionService(
         }
 
         var messageCount = await DeleteMessagesCoreAsync(groupId, clearPointers: false, ct);
+
+        await dbContext.PendingMessageChanges
+            .Where(p => p.GroupId == groupId)
+            .ExecuteDeleteAsync(ct);
 
         var memberCount = await dbContext.GroupMembers
             .Where(m => m.GroupId == groupId)

@@ -1,9 +1,12 @@
 using MessageService.Controllers;
+using MessageService.Data;
 using MessageService.Options;
 using MessageService.Services;
 using MessageService.Tests.TestSupport;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using OptionsFactory = Microsoft.Extensions.Options.Options;
 
@@ -13,8 +16,23 @@ namespace MessageService.Tests.Controllers;
 // host 驗證；這裡單獨測 controller 對 IIngestSink 例外的映射邏輯、IngestSideEffects 有沒有被
 // 正確呼叫、以及 Stage 3 新增端點（content-work／profiles）對 IContentWorkSource／IProfileStore
 // 的轉發是否正確——用 Fake 依賴隔開，不需要真的資料庫或 HTTP。
-public class IngestControllerTests
+public class IngestControllerTests : IDisposable
 {
+    private readonly SqliteConnection _connection = SqliteTestDatabase.CreateOpenConnection();
+    private readonly MessageDbContext _dbContext;
+
+    public IngestControllerTests()
+    {
+        _dbContext = new MessageDbContext(new DbContextOptionsBuilder<MessageDbContext>().UseSqlite(_connection).Options);
+        _dbContext.Database.EnsureCreated();
+    }
+
+    public void Dispose()
+    {
+        _dbContext.Dispose();
+        _connection.Dispose();
+    }
+
     private static IngestEnvelope SampleEnvelope() => new(
         WebhookEventId: "evt-1",
         LineMessageId: "m1",
@@ -29,7 +47,7 @@ public class IngestControllerTests
         HasContent: false,
         ContentFileName: null);
 
-    private static IngestController CreateController(
+    private IngestController CreateController(
         IIngestSink? sink = null,
         FakeContentWorkSource? contentWorkSource = null,
         FakeProfileStore? profileStore = null,
@@ -39,6 +57,7 @@ public class IngestControllerTests
         PushHeartbeatTracker? pushHeartbeatTracker = null) =>
         new(
             sink ?? new FakeIngestSink(),
+            new MessageChangeApplier(_dbContext, TimeProvider.System, NullLogger<MessageChangeApplier>.Instance),
             contentWorkSource ?? new FakeContentWorkSource(),
             profileStore ?? new FakeProfileStore(),
             downloadQueue ?? new FakeContentDownloadQueue(),
@@ -109,6 +128,63 @@ public class IngestControllerTests
         await controller.SubmitEvent(SampleEnvelope(), CancellationToken.None);
 
         Assert.Equal(7, Assert.Single(downloadQueue.Enqueued));
+    }
+
+    // === POST side-events ===
+
+    private static SideEvent SampleSideEvent() =>
+        new(SideEvent.UnsendKind, "evt-unsend", "G1", "m1", DateTimeOffset.UtcNow, null);
+
+    [Fact]
+    public async Task SubmitSideEvent_Valid_ReturnsApplied()
+    {
+        var result = await CreateController().SubmitSideEvent(
+            SampleSideEvent() with { GroupId = new string('g', 64), LineMessageId = new string('m', 64) },
+            CancellationToken.None);
+
+        var ok = Assert.IsType<OkObjectResult>(result);
+        Assert.Equal("applied", Assert.IsType<SideEventResponse>(ok.Value).Result);
+        Assert.Equal(1, await _dbContext.PendingMessageChanges.CountAsync());
+    }
+
+    [Fact]
+    public async Task SubmitSideEvent_UnknownKind_ReturnsUnsupported()
+    {
+        var result = await CreateController().SubmitSideEvent(
+            SampleSideEvent() with { Kind = "reaction" }, CancellationToken.None);
+
+        var ok = Assert.IsType<OkObjectResult>(result);
+        Assert.Equal("unsupported", Assert.IsType<SideEventResponse>(ok.Value).Result);
+        Assert.Equal(0, await _dbContext.PendingMessageChanges.CountAsync());
+    }
+
+    public static TheoryData<SideEvent> InvalidSideEvents() => new(
+        SampleSideEvent() with { GroupId = "" },
+        SampleSideEvent() with { GroupId = "  " },
+        SampleSideEvent() with { GroupId = new string('g', 65) },
+        SampleSideEvent() with { LineMessageId = "" },
+        SampleSideEvent() with { LineMessageId = new string('m', 65) },
+        SampleSideEvent() with { EventTimestamp = default });
+
+    [Theory]
+    [MemberData(nameof(InvalidSideEvents))]
+    public async Task SubmitSideEvent_Invalid_ReturnsBadRequestAndWritesNothing(SideEvent sideEvent)
+    {
+        var result = await CreateController().SubmitSideEvent(sideEvent, CancellationToken.None);
+
+        Assert.IsType<BadRequestObjectResult>(result);
+        Assert.Equal(0, await _dbContext.PendingMessageChanges.CountAsync());
+    }
+
+    [Fact]
+    public async Task SubmitSideEvent_DatabaseFails_Returns500()
+    {
+        await _dbContext.Database.ExecuteSqlRawAsync("DROP TABLE PendingMessageChanges");
+
+        var result = await CreateController().SubmitSideEvent(SampleSideEvent(), CancellationToken.None);
+
+        var problem = Assert.IsType<ObjectResult>(result);
+        Assert.Equal(StatusCodes.Status500InternalServerError, problem.StatusCode);
     }
 
     // === POST events-batch（問題9） ===

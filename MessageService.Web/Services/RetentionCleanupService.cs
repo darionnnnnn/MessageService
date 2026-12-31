@@ -62,6 +62,7 @@ public class RetentionCleanupService(
     {
         using var scope = scopeFactory.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
+        var changeApplier = scope.ServiceProvider.GetRequiredService<MessageChangeApplier>();
 
         var storedRetentionDays = await GetRetentionDaysAsync(dbContext, cancellationToken);
 
@@ -81,6 +82,8 @@ public class RetentionCleanupService(
         }
 
         var cutoff = DateTimeOffset.UtcNow.AddDays(-retentionDays);
+
+        await ApplyPendingChangesAsync(changeApplier, cancellationToken);
 
         var totalDeleted = 0;
         while (true)
@@ -120,6 +123,7 @@ public class RetentionCleanupService(
         // 孤兒不會因為分批而累積，整輪結束前清一次即可（避免每批都對 MessageContentBlobs
         // 做全表反連結掃描）；即使本輪一筆訊息都沒刪也會跑，用來收清除期間之外既有的歷史孤兒
         await DeleteOrphanBlobsAsync(dbContext, cancellationToken);
+        await DeleteExpiredPendingChangesAsync(dbContext, cancellationToken);
 
         logger.LogInformation(
             "Retention cleanup removed {Count} group messages older than {Cutoff:yyyy-MM-dd} (retention: {RetentionDays} days)",
@@ -141,6 +145,43 @@ public class RetentionCleanupService(
                     "保留期清除已刪除 {Count} 筆訊息，但 SQLite 不會自動回收磁碟空間，若需釋放空間請人工執行 VACUUM。",
                     totalDeleted);
             }
+        }
+    }
+
+    /// <summary>清除前先補套用「原訊息已經存在」的收回與編輯，免得等到逾期被清掉。</summary>
+    private async Task ApplyPendingChangesAsync(MessageChangeApplier changeApplier, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await changeApplier.ApplyArrivedAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Applying pending message changes failed; retention cleanup will continue");
+        }
+    }
+
+    /// <summary>清掉等不到原訊息、超過 <see cref="PendingMessageChange.KeepDays"/> 天的暫存。</summary>
+    private async Task DeleteExpiredPendingChangesAsync(MessageDbContext dbContext, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var cutoff = DateTimeOffset.UtcNow.AddDays(-PendingMessageChange.KeepDays);
+            await dbContext.PendingMessageChanges
+                .Where(p => p.ReceivedAt < cutoff)
+                .ExecuteDeleteAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Expired pending message change cleanup failed; retention cleanup will continue");
         }
     }
 

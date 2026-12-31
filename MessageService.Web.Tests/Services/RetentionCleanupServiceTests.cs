@@ -17,13 +17,15 @@ public class RetentionCleanupServiceTests : IDisposable
 {
     private readonly SqliteConnection _connection;
     private readonly ServiceProvider _provider;
+    private readonly CommandFailureInterceptor _commands = new();
 
     public RetentionCleanupServiceTests()
     {
         _connection = SqliteTestDatabase.CreateOpenConnection();
 
         var services = new ServiceCollection();
-        services.AddDbContext<MessageDbContext>(o => o.UseSqlite(_connection));
+        services.AddDbContext<MessageDbContext>(o => o.UseSqlite(_connection).AddInterceptors(_commands));
+        AddApplier(services);
         _provider = services.BuildServiceProvider();
 
         using var scope = _provider.CreateScope();
@@ -375,6 +377,7 @@ public class RetentionCleanupServiceTests : IDisposable
         services.AddDbContext<MessageDbContext>(o =>
             o.UseSqlite(connection)
              .AddInterceptors(interceptor));
+        AddApplier(services);
         using var provider = services.BuildServiceProvider();
 
         using (var scope = provider.CreateScope())
@@ -470,6 +473,150 @@ public class RetentionCleanupServiceTests : IDisposable
             // 驗證孤兒清理指令在跨多批次刪除時，整輪只被執行了 1 次（而非每批次一次 + 結尾一次共 3 次）
             Assert.Equal(1, interceptor.OrphanCleanupCommandCount);
         }
+    }
+
+    private static void AddApplier(IServiceCollection services)
+    {
+        services.AddLogging();
+        services.AddSingleton(TimeProvider.System);
+        services.AddScoped<MessageChangeApplier>();
+    }
+
+    private static GroupMessage Message(string groupId, string lineMessageId, int ageDays = 0) => new()
+    {
+        WebhookEventId = $"evt-{groupId}-{lineMessageId}", LineMessageId = lineMessageId, GroupId = groupId,
+        MessageType = "text", Text = "x",
+        EventTimestamp = DateTimeOffset.UtcNow.AddDays(-ageDays), ReceivedAt = DateTimeOffset.UtcNow.AddDays(-ageDays)
+    };
+
+    private static PendingMessageChange PendingUnsend(string groupId, string lineMessageId, int ageDays = 0) => new()
+    {
+        GroupId = groupId, LineMessageId = lineMessageId, Kind = MessageChangeKind.Unsend,
+        EventTimestamp = DateTimeOffset.UtcNow.AddDays(-ageDays), ReceivedAt = DateTimeOffset.UtcNow.AddDays(-ageDays)
+    };
+
+    private async Task SeedAsync(Action<MessageDbContext> seed)
+    {
+        using var scope = _provider.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
+        seed(dbContext);
+        await dbContext.SaveChangesAsync();
+    }
+
+    private async Task<T> QueryAsync<T>(Func<MessageDbContext, Task<T>> query)
+    {
+        using var scope = _provider.CreateScope();
+        return await query(scope.ServiceProvider.GetRequiredService<MessageDbContext>());
+    }
+
+    [Fact]
+    public async Task RunCleanupAsync_AppliesChangeThatFailedWhenMessageArrived()
+    {
+        await SeedAsync(db => db.PendingMessageChanges.Add(PendingUnsend("G1", "m1")));
+        _commands.FailWhen = c => c.CommandText.StartsWith("UPDATE \"GroupMessages\"", StringComparison.Ordinal);
+        using (var scope = _provider.CreateScope())
+        {
+            var dbContext = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
+            var sink = new DirectIngestSink(
+                dbContext, scope.ServiceProvider.GetRequiredService<MessageChangeApplier>(),
+                NullLogger<DirectIngestSink>.Instance);
+            await sink.SubmitAsync(
+                new IngestEnvelope("evt-1", "m1", "G1", "U1", "text", "hello", null, null,
+                    DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, false, null),
+                CancellationToken.None);
+        }
+        Assert.Null(await QueryAsync(db => db.GroupMessages.Select(m => m.UnsentAt).SingleAsync()));
+
+        _commands.FailWhen = null;
+        await CreateService().RunCleanupAsync(CancellationToken.None);
+
+        Assert.NotNull(await QueryAsync(db => db.GroupMessages.Select(m => m.UnsentAt).SingleAsync()));
+        Assert.Equal(0, await QueryAsync(db => db.PendingMessageChanges.CountAsync()));
+    }
+
+    [Fact]
+    public async Task RunCleanupAsync_PendingChangeFailingToApply_DoesNotStopOthersNorPurge()
+    {
+        await SetRetentionDaysAsync(30);
+        await SeedAsync(db =>
+        {
+            db.GroupMessages.AddRange(Message("G-BAD", "m1"), Message("G1", "m1"), Message("G1", "expired", ageDays: 40));
+            db.PendingMessageChanges.AddRange(
+                PendingUnsend("G-BAD", "m1"),
+                PendingUnsend("G1", "m1"),
+                PendingUnsend("G1", "orphan", ageDays: 31));
+        });
+        _commands.FailWhen = c => c.CommandText.StartsWith("UPDATE \"GroupMessages\"", StringComparison.Ordinal)
+            && c.Parameters.Cast<DbParameter>().Any(p => "G-BAD".Equals(p.Value));
+
+        await CreateService().RunCleanupAsync(CancellationToken.None);
+
+        _commands.FailWhen = null;
+        Assert.Equal(2, await QueryAsync(db => db.GroupMessages.CountAsync()));
+        Assert.NotNull(await QueryAsync(db => db.GroupMessages.Where(m => m.GroupId == "G1").Select(m => m.UnsentAt).SingleAsync()));
+        Assert.Equal("G-BAD", await QueryAsync(db => db.PendingMessageChanges.Select(p => p.GroupId).SingleAsync()));
+    }
+
+    [Fact]
+    public async Task RunCleanupAsync_WholeReapplyFails_StillPurgesExpiredData()
+    {
+        await SetRetentionDaysAsync(30);
+        await SeedAsync(db =>
+        {
+            db.GroupMessages.AddRange(Message("G1", "m1"), Message("G1", "expired", ageDays: 40));
+            db.PendingMessageChanges.AddRange(PendingUnsend("G1", "m1"), PendingUnsend("G1", "orphan", ageDays: 31));
+        });
+        _commands.FailWhen = c => c.CommandText.StartsWith("SELECT", StringComparison.Ordinal)
+            && c.CommandText.Contains("\"PendingMessageChanges\"", StringComparison.Ordinal);
+
+        await CreateService().RunCleanupAsync(CancellationToken.None);
+
+        _commands.FailWhen = null;
+        Assert.Equal("m1", await QueryAsync(db => db.GroupMessages.Select(m => m.LineMessageId).SingleAsync()));
+        Assert.Equal("m1", await QueryAsync(db => db.PendingMessageChanges.Select(p => p.LineMessageId).SingleAsync()));
+    }
+
+    [Fact]
+    public async Task RunCleanupAsync_PendingTableMissing_StillPurgesExpiredMessages()
+    {
+        await SetRetentionDaysAsync(30);
+        await SeedAsync(db => db.GroupMessages.Add(Message("G1", "expired", ageDays: 40)));
+        await QueryAsync(db => db.Database.ExecuteSqlRawAsync("DROP TABLE PendingMessageChanges"));
+
+        await CreateService().RunCleanupAsync(CancellationToken.None);
+
+        Assert.Equal(0, await QueryAsync(db => db.GroupMessages.CountAsync()));
+    }
+
+    [Fact]
+    public async Task RunCleanupAsync_KeepsPendingChangeAt29Days_RemovesAt31Days()
+    {
+        var justOver30Days = PendingUnsend("G1", "day30plus");
+        justOver30Days.ReceivedAt = DateTimeOffset.UtcNow.AddDays(-30).AddHours(-1);
+        await SeedAsync(db => db.PendingMessageChanges.AddRange(
+            PendingUnsend("G1", "day29", ageDays: 29), justOver30Days, PendingUnsend("G1", "day31", ageDays: 31)));
+
+        await CreateService().RunCleanupAsync(CancellationToken.None);
+
+        Assert.Equal("day29", await QueryAsync(db => db.PendingMessageChanges.Select(p => p.LineMessageId).SingleAsync()));
+    }
+
+    [Fact]
+    public async Task RunCleanupAsync_ReappliesBacklogLargerThanOneBatch()
+    {
+        await SeedAsync(db =>
+        {
+            for (var i = 0; i < 501; i++)
+            {
+                db.GroupMessages.Add(Message("G1", $"m{i}"));
+                db.PendingMessageChanges.Add(PendingUnsend("G1", $"m{i}"));
+            }
+        });
+
+        await CreateService().RunCleanupAsync(CancellationToken.None);
+
+        Assert.Equal(501, await QueryAsync(db => db.GroupMessages.CountAsync(m => m.UnsentAt != null)));
+        Assert.Equal(0, await QueryAsync(db => db.PendingMessageChanges.CountAsync()));
     }
 
     private sealed class OrphanBlobCommandCountingInterceptor : DbCommandInterceptor

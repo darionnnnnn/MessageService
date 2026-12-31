@@ -16,6 +16,7 @@ namespace MessageService.Controllers;
 [RequiresCapability(Capability.IngestApi)]
 public class IngestController(
     IIngestSink sink,
+    MessageChangeApplier changeApplier,
     IContentWorkSource contentWorkSource,
     IProfileStore profileStore,
     IContentDownloadQueue downloadQueue,
@@ -99,6 +100,36 @@ public class IngestController(
         }
 
         return Ok(results);
+    }
+
+    private const int MaxIdLength = 64;
+
+    /// <summary>收回與編輯走獨立端點：混進訊息批次的話，舊版 Core 會退回整批。</summary>
+    [HttpPost("side-events")]
+    public async Task<IActionResult> SubmitSideEvent([FromBody] SideEvent sideEvent, CancellationToken cancellationToken)
+    {
+        // 缺字串欄位由 [ApiController] 的模型驗證回 400；時間是實值型別，缺了只會是預設值
+        if (string.IsNullOrWhiteSpace(sideEvent.GroupId) || sideEvent.GroupId.Length > MaxIdLength
+            || string.IsNullOrWhiteSpace(sideEvent.LineMessageId) || sideEvent.LineMessageId.Length > MaxIdLength
+            || sideEvent.EventTimestamp == default)
+        {
+            return BadRequest("GroupId and LineMessageId must be 1-64 characters and EventTimestamp is required.");
+        }
+
+        try
+        {
+            var supported = await changeApplier.SubmitAsync(sideEvent, cancellationToken);
+            return Ok(new SideEventResponse(supported ? "applied" : "unsupported"));
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to ingest side event {WebhookEventId}", sideEvent.WebhookEventId);
+            return Problem(statusCode: StatusCodes.Status500InternalServerError);
+        }
     }
 
     private const string LegacyEdgeOwnerId = "legacy-edge";

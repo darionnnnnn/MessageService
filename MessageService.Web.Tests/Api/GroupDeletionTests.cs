@@ -361,6 +361,19 @@ public class GroupDeletionTests : IDisposable
                 ReceivedAt = now
             });
 
+            // 尚未套用的收回與編輯：兩個群組各放一筆
+            dbContext.PendingMessageChanges.AddRange(
+                new PendingMessageChange
+                {
+                    GroupId = groupId, LineMessageId = "not-arrived", Kind = MessageChangeKind.Edit,
+                    EventTimestamp = now, Text = "尚未套用", ReceivedAt = now
+                },
+                new PendingMessageChange
+                {
+                    GroupId = "G2", LineMessageId = "not-arrived", Kind = MessageChangeKind.Unsend,
+                    EventTimestamp = now, ReceivedAt = now
+                });
+
             await Task.CompletedTask;
         });
 
@@ -405,6 +418,8 @@ public class GroupDeletionTests : IDisposable
         Assert.Equal(1, await db.Groups.CountAsync(g => g.GroupId == "G2"));
         Assert.Equal(1, await db.GroupMembers.CountAsync(m => m.GroupId == "G2"));
         Assert.Equal(1, await db.GroupMessages.CountAsync(m => m.GroupId == "G2"));
+
+        Assert.Equal("G2", Assert.Single(await db.PendingMessageChanges.ToListAsync()).GroupId);
     }
 
     [Fact]

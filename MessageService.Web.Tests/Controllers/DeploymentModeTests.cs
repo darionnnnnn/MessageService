@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Nodes;
 using MessageService.Controllers;
 using MessageService.Data;
 using MessageService.Models;
@@ -428,6 +429,133 @@ public class DeploymentModeTests : IDisposable
         using var scope = factory.Services.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
         Assert.Equal(1, await dbContext.GroupMessages.CountAsync(m => m.WebhookEventId == "evt-dup"));
+    }
+
+    // === POST side-events ===
+
+    private const string SideEventBody =
+        """{"kind":"unsend","webhookEventId":"evt-unsend","groupId":"G1","lineMessageId":"m1","eventTimestamp":"2026-08-17T00:00:00Z"}""";
+
+    private WebApplicationFactory<Program> CreateSideEventFactory() =>
+        CreateFactory(builder =>
+        {
+            builder.UseSetting("Deployment:Mode", "Db");
+            builder.UseSetting("Ingest:ApiKey", "correct-key");
+            builder.UseSetting("ConnectionStrings:Sqlite", $"Data Source={_dbPath}");
+        });
+
+    private static Task<HttpResponseMessage> PostSideEventAsync(HttpClient client, string body) =>
+        client.PostAsync("/api/ingest/side-events", new StringContent(body, Encoding.UTF8, "application/json"));
+
+    [Fact]
+    public async Task DbMode_SideEvents_AppliesChange_AndRedeliveryIsStillApplied()
+    {
+        using var factory = CreateSideEventFactory();
+        using var client = factory.CreateClient();
+        client.DefaultRequestHeaders.Add("X-Ingest-Key", "correct-key");
+        var submitted = await client.PostAsJsonAsync("/api/ingest/events", SampleEnvelope());
+        Assert.Equal(HttpStatusCode.OK, submitted.StatusCode);
+
+        for (var i = 0; i < 2; i++)
+        {
+            var response = await PostSideEventAsync(client, SideEventBody);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal("""{"result":"applied"}""", await response.Content.ReadAsStringAsync());
+        }
+
+        using var scope = factory.Services.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
+        var message = await dbContext.GroupMessages.SingleAsync();
+        Assert.NotNull(message.UnsentAt);
+        Assert.Equal(1, message.ChangeSeq);
+    }
+
+    [Fact]
+    public async Task DbMode_SideEvents_UnknownKind_ReturnsUnsupported()
+    {
+        using var factory = CreateSideEventFactory();
+        using var client = factory.CreateClient();
+        client.DefaultRequestHeaders.Add("X-Ingest-Key", "correct-key");
+
+        var response = await PostSideEventAsync(client, SideEventBody.Replace("\"unsend\"", "\"reaction\""));
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("""{"result":"unsupported"}""", await response.Content.ReadAsStringAsync());
+    }
+
+    [Theory]
+    [InlineData("kind")]
+    [InlineData("webhookEventId")]
+    [InlineData("groupId")]
+    [InlineData("lineMessageId")]
+    [InlineData("eventTimestamp")]
+    public async Task DbMode_SideEvents_MissingField_ReturnsBadRequest(string field)
+    {
+        using var factory = CreateSideEventFactory();
+        using var client = factory.CreateClient();
+        client.DefaultRequestHeaders.Add("X-Ingest-Key", "correct-key");
+        var body = JsonNode.Parse(SideEventBody)!.AsObject();
+        Assert.True(body.Remove(field));
+
+        var response = await PostSideEventAsync(client, body.ToJsonString());
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("wrong-key")]
+    public async Task DbMode_SideEvents_MissingOrWrongKey_ReturnsUnauthorized(string? key)
+    {
+        using var factory = CreateSideEventFactory();
+        using var client = factory.CreateClient();
+        if (key is not null)
+        {
+            client.DefaultRequestHeaders.Add("X-Ingest-Key", key);
+        }
+
+        var response = await PostSideEventAsync(client, SideEventBody);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task DbMode_SideEvents_DisallowedIp_ReturnsForbidden()
+    {
+        using var factory = CreateFactory(builder =>
+        {
+            builder.UseSetting("Deployment:Mode", "Db");
+            builder.UseSetting("Ingest:ApiKey", "correct-key");
+            builder.UseSetting("ConnectionStrings:Sqlite", $"Data Source={_dbPath}");
+            builder.UseSetting("Ingest:AllowedClientIps:0", "10.0.0.1");
+            builder.ConfigureServices(services =>
+                services.AddSingleton<IStartupFilter>(new FakeRemoteIpStartupFilter(IPAddress.Parse("192.168.1.1"))));
+        }, allowLocalhost: false);
+        using var client = factory.CreateClient();
+        client.DefaultRequestHeaders.Add("X-Ingest-Key", "correct-key");
+
+        var response = await PostSideEventAsync(client, SideEventBody);
+
+        Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task ViewerMode_SideEvents_RouteDoesNotExist()
+    {
+        using var factory = CreateFactory(builder =>
+        {
+            builder.UseSetting("Deployment:Mode", "Viewer");
+            builder.UseSetting("ConnectionStrings:Sqlite", $"Data Source={_dbPath}");
+            builder.UseSetting("Viewer:AllowedClientIps:0", "127.0.0.1");
+        });
+        using var client = factory.CreateClient();
+        client.DefaultRequestHeaders.Add("X-Ingest-Key", "correct-key");
+
+        var response = await PostSideEventAsync(client, SideEventBody);
+
+        Assert.True(
+            response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed,
+            $"預期 404 或 405，實際是 {response.StatusCode}");
     }
 
     // === Stage 3：content-work／profiles 端點的真實 HTTP 整合測試 ===

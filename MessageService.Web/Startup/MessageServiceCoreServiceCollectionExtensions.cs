@@ -205,6 +205,7 @@ public static class MessageServiceCoreServiceCollectionExtensions
             }
 
             builder.Services.AddScoped<IIngestSink, DirectIngestSink>();
+            builder.Services.AddScoped<MessageChangeApplier>();
         }
 
         if (capabilities.RunsRetention)

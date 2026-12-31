@@ -58,7 +58,7 @@ public class IngestSinkEquivalenceTests : IDisposable
         var options = new DbContextOptionsBuilder<MessageDbContext>().UseSqlite($"Data Source={_directDbPath}").Options;
         using var dbContext = new MessageDbContext(options);
         await dbContext.Database.EnsureCreatedAsync();
-        var sink = new DirectIngestSink(dbContext, NullLogger<DirectIngestSink>.Instance);
+        var sink = new DirectIngestSink(dbContext, new MessageChangeApplier(dbContext, TimeProvider.System, NullLogger<MessageChangeApplier>.Instance), NullLogger<DirectIngestSink>.Instance);
 
         await sink.SubmitAsync(envelope, CancellationToken.None);
 
@@ -138,7 +138,7 @@ public class IngestSinkEquivalenceTests : IDisposable
             await directDbContext.Database.EnsureCreatedAsync();
             // 靜態型別要是介面本身——SubmitBatchAsync 是預設介面方法，只有透過介面型別
             // 的變數才能呼叫到（透過具體類別的變數呼叫會編譯錯誤，找不到這個成員）
-            IIngestSink directSink = new DirectIngestSink(directDbContext, NullLogger<DirectIngestSink>.Instance);
+            IIngestSink directSink = new DirectIngestSink(directDbContext, new MessageChangeApplier(directDbContext, TimeProvider.System, NullLogger<MessageChangeApplier>.Instance), NullLogger<DirectIngestSink>.Instance);
             await directSink.SubmitBatchAsync(envelopes, CancellationToken.None);
         }
 
@@ -190,7 +190,7 @@ public class IngestSinkEquivalenceTests : IDisposable
         using (var dbContext = new MessageDbContext(optionsA))
         {
             await dbContext.Database.EnsureCreatedAsync();
-            var sink = new DirectIngestSink(dbContext, NullLogger<DirectIngestSink>.Instance);
+            var sink = new DirectIngestSink(dbContext, new MessageChangeApplier(dbContext, TimeProvider.System, NullLogger<MessageChangeApplier>.Instance), NullLogger<DirectIngestSink>.Instance);
             var first = await sink.SubmitAsync(envelope, CancellationToken.None);
             var second = await sink.SubmitAsync(envelope, CancellationToken.None);
             Assert.Equal(first.ContentId, second.ContentId);
