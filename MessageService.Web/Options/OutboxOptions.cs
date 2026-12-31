@@ -20,4 +20,14 @@ public class OutboxOptions
     public int BaseRetryDelaySeconds { get; set; } = 5;
 
     public int MaxRetryDelaySeconds { get; set; } = 300;
+
+    public TimeSpan ComputeBackoff(int attempts)
+    {
+        // 指數退避：第 N 次失敗延遲 BaseRetryDelaySeconds × 2^(N-1)，封頂 MaxRetryDelaySeconds。
+        // attempts 很大時 Math.Pow 會趨近 double.PositiveInfinity，Math.Min 仍會正確封頂，
+        // 不需要額外的溢位保護。
+        var exponentialSeconds = BaseRetryDelaySeconds * Math.Pow(2, attempts - 1);
+        var seconds = Math.Min(exponentialSeconds, MaxRetryDelaySeconds);
+        return TimeSpan.FromSeconds(seconds);
+    }
 }

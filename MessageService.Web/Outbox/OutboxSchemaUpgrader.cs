@@ -80,6 +80,33 @@ public static class OutboxSchemaUpgrader
         createIndex.ExecuteNonQuery();
     }
 
+    /// <summary>EnsureCreated() 不會替既有的 outbox.db 補新資料表。建出來的結構要跟
+    /// EnsureCreated() 完全相同（有測試比對）。</summary>
+    public static void EnsureSideEntriesTable(string connectionString, int busyTimeoutMs)
+    {
+        using var connection = new SqliteConnection(connectionString);
+        connection.Open();
+        SetBusyTimeout(connection, busyTimeoutMs);
+
+        using var create = connection.CreateCommand();
+        create.CommandText = """
+            CREATE TABLE IF NOT EXISTS SideEntries (
+                Id INTEGER NOT NULL CONSTRAINT PK_SideEntries PRIMARY KEY AUTOINCREMENT,
+                Kind TEXT NOT NULL,
+                WebhookEventId TEXT NOT NULL,
+                PayloadJson TEXT NOT NULL,
+                CreatedAt INTEGER NOT NULL,
+                Attempts INTEGER NOT NULL,
+                NextAttemptAt INTEGER NULL,
+                LastError TEXT NULL,
+                DeadLetteredAt INTEGER NULL
+            );
+            CREATE INDEX IF NOT EXISTS IX_SideEntries_NextAttemptAt ON SideEntries(NextAttemptAt);
+            CREATE UNIQUE INDEX IF NOT EXISTS IX_SideEntries_WebhookEventId ON SideEntries(WebhookEventId);
+            """;
+        create.ExecuteNonQuery();
+    }
+
     public static void SetBusyTimeout(SqliteConnection connection, int busyTimeoutMs)
     {
         SqliteBusyTimeoutInterceptor.SetBusyTimeout(connection, busyTimeoutMs);

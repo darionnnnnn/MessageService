@@ -7,6 +7,8 @@ using MessageService.Tests.TestSupport;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using OptionsFactory = Microsoft.Extensions.Options.Options;
 using Xunit;
 
@@ -51,7 +53,8 @@ public class EdgeControllerTests : IDisposable
         EdgeContentStaging? staging = null,
         EdgeProfileStaging? profileStaging = null,
         DeploymentCapabilities? capabilities = null,
-        EdgeProxyStatusProbe? edgeProxyProbe = null)
+        EdgeProxyStatusProbe? edgeProxyProbe = null,
+        SideEntryBacklogMonitor? backlogMonitor = null)
     {
         return new EdgeController(
             _dbContext,
@@ -62,7 +65,9 @@ public class EdgeControllerTests : IDisposable
             _downloadQueue,
             OptionsFactory.Create(new DeploymentOptions { Mode = DeploymentMode.Edge }),
             OptionsFactory.Create(new OutboxOptions()),
-            edgeProxyProbe ?? CreateDefaultProbe());
+            edgeProxyProbe ?? CreateDefaultProbe(),
+            backlogMonitor ?? new SideEntryBacklogMonitor(TimeProvider.System, NullLogger<SideEntryBacklogMonitor>.Instance),
+            NullLogger<EdgeController>.Instance);
     }
 
     [Fact]
@@ -172,5 +177,136 @@ public class EdgeControllerTests : IDisposable
 
         Assert.True(response.ProxyReachable);
         Assert.Equal(startTime, response.ProxyProcessStartedAt);
+    }
+
+    // === 收回與編輯 ===
+
+    private async Task AddSideEntryAsync(
+        string webhookEventId, string kind, DateTimeOffset? nextAttemptAt = null,
+        DateTimeOffset? deadLetteredAt = null, DateTimeOffset? createdAt = null)
+    {
+        _dbContext.SideEntries.Add(new SideEntry
+        {
+            WebhookEventId = webhookEventId,
+            Kind = kind,
+            PayloadJson = "{}",
+            CreatedAt = createdAt ?? DateTimeOffset.UtcNow,
+            NextAttemptAt = nextAttemptAt,
+            DeadLetteredAt = deadLetteredAt,
+        });
+        await _dbContext.SaveChangesAsync();
+    }
+
+    private static async Task<EdgePollResponse> PollAsync(EdgeController controller, params string[] kinds)
+    {
+        var result = await controller.Poll(new EdgePollRequest([], [], kinds));
+        return Assert.IsType<EdgePollResponse>(Assert.IsType<OkObjectResult>(result.Result).Value);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Poll_WithoutSupportedKinds_ReturnsNoSideEvents_AndKeepsThem(bool emptyList)
+    {
+        await AddSideEntryAsync("side-1", SideEvent.UnsendKind);
+
+        var result = await CreateController().Poll(new EdgePollRequest([], [], emptyList ? [] : null));
+        var response = Assert.IsType<EdgePollResponse>(Assert.IsType<OkObjectResult>(result.Result).Value);
+
+        Assert.Null(response.SideEvents);
+        Assert.Equal(1, await _dbContext.SideEntries.CountAsync());
+    }
+
+    [Fact]
+    public async Task Poll_OnlyUnsendSupported_EditStaysAfterAck()
+    {
+        await AddSideEntryAsync("side-unsend", SideEvent.UnsendKind);
+        await AddSideEntryAsync("side-edit", SideEvent.EditKind);
+        var controller = CreateController();
+
+        var response = await PollAsync(controller, SideEvent.UnsendKind);
+        var item = Assert.Single(response.SideEvents!);
+        Assert.Equal("side-unsend", item.WebhookEventId);
+
+        await controller.AckOutbox(new EdgeOutboxAckRequest([item.WebhookEventId]), CancellationToken.None);
+
+        Assert.Equal("side-edit", (await _dbContext.SideEntries.AsNoTracking().SingleAsync()).WebhookEventId);
+    }
+
+    [Fact]
+    public async Task Poll_SideEvents_IgnoresBackoff_SkipsDeadLetters_OrderedByIdUpToBatchSize()
+    {
+        await AddSideEntryAsync("dead", SideEvent.UnsendKind, deadLetteredAt: DateTimeOffset.UtcNow);
+        await AddSideEntryAsync("backoff", SideEvent.UnsendKind, nextAttemptAt: DateTimeOffset.UtcNow.AddHours(1));
+        var batchSize = new OutboxOptions().BatchSize;
+        for (var i = 0; i < batchSize; i++)
+        {
+            await AddSideEntryAsync($"side-{i}", SideEvent.EditKind);
+        }
+
+        var response = await PollAsync(CreateController(), SideEvent.UnsendKind, SideEvent.EditKind);
+
+        Assert.Equal(batchSize, response.SideEvents!.Count);
+        Assert.Equal("backoff", response.SideEvents[0].WebhookEventId);
+        Assert.Equal("side-0", response.SideEvents[1].WebhookEventId);
+    }
+
+    [Fact]
+    public async Task AckOutbox_FullBatchOfBothKinds_DeletesFromBothTables()
+    {
+        var batchSize = new OutboxOptions().BatchSize;
+        var ids = new List<string>();
+        for (var i = 0; i < batchSize; i++)
+        {
+            _dbContext.Entries.Add(new OutboxEntry
+            {
+                WebhookEventId = $"msg-{i}", PayloadJson = "{}", CreatedAt = DateTimeOffset.UtcNow,
+            });
+            await AddSideEntryAsync($"side-{i}", SideEvent.UnsendKind);
+            ids.Add($"msg-{i}");
+            ids.Add($"side-{i}");
+        }
+
+        var result = await CreateController().AckOutbox(new EdgeOutboxAckRequest(ids), CancellationToken.None);
+
+        Assert.IsType<NoContentResult>(result);
+        Assert.Equal(0, await _dbContext.Entries.CountAsync());
+        Assert.Equal(0, await _dbContext.SideEntries.CountAsync());
+    }
+
+    [Fact]
+    public async Task Poll_ChecksSideEntryBacklog()
+    {
+        await AddSideEntryAsync("old", SideEvent.UnsendKind, createdAt: DateTimeOffset.UtcNow.AddMinutes(-5));
+        var logger = new ListLogger<SideEntryBacklogMonitor>();
+        var controller = CreateController(backlogMonitor: new SideEntryBacklogMonitor(TimeProvider.System, logger));
+
+        await controller.Poll();
+
+        Assert.Contains("尚未送出", Assert.Single(logger.Messages));
+    }
+
+    [Fact]
+    public async Task Poll_BacklogCheckFails_PollStillSucceeds()
+    {
+        // 沒帶種類時，只有積壓監控會碰 SideEntries
+        await _dbContext.Database.ExecuteSqlRawAsync("DROP TABLE SideEntries");
+
+        var result = await CreateController().Poll();
+
+        Assert.IsType<OkObjectResult>(result.Result);
+    }
+
+    private sealed class ListLogger<T> : ILogger<T>
+    {
+        public List<string> Messages { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) =>
+            Messages.Add(formatter(state, exception));
     }
 }

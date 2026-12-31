@@ -95,6 +95,9 @@ public class EdgePullService(
     /// 持續失敗時每秒都會再試一次，不節流的話一樣刷爆 log。</summary>
     private DateTimeOffset? _lastFetchFailureWarningAt;
 
+    /// <summary>收回／編輯套用失敗的告警節流時點：失敗的不確認，每輪都會再來。</summary>
+    private DateTimeOffset? _lastSideEventFailureWarningAt;
+
     protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
         Task.WhenAll(RunPollLoopAsync(stoppingToken), RunContentLoopAsync(stoppingToken));
 
@@ -251,7 +254,9 @@ public class EdgePullService(
             dispatch = await BuildDispatchAsync(scope.ServiceProvider, cancellationToken);
             profileDispatch = await BuildProfileDispatchAsync(scope.ServiceProvider, cancellationToken);
             using var pollResponse = await client.PostAsJsonAsync(
-                "api/edge/poll", new EdgePollRequest(dispatch, profileDispatch), cancellationToken);
+                "api/edge/poll",
+                new EdgePollRequest(dispatch, profileDispatch, SideEvent.SupportedKinds),
+                cancellationToken);
             pollResponse.EnsureSuccessStatusCode();
             response = await pollResponse.Content.ReadFromJsonAsync<EdgePollResponse>(cancellationToken);
         }
@@ -277,6 +282,8 @@ public class EdgePullService(
         var acknowledged = await LandMessagesAsync(scope.ServiceProvider, response, cancellationToken);
         await HandleContentAsync(scope.ServiceProvider, response, cancellationToken);
         await HandleProfileResultsAsync(scope.ServiceProvider, response, cancellationToken);
+        // 一定要在訊息落地之後：同一批的原訊息與收回才能這一輪就套上
+        acknowledged.AddRange(await ApplySideEventsAsync(response, cancellationToken));
 
         if (acknowledged.Count > 0)
         {
@@ -667,6 +674,56 @@ public class EdgePullService(
                 if (item.ContentId is { } contentId)
                 {
                     _freshContentIds.Add(contentId);
+                }
+            }
+        }
+
+        return acknowledged;
+    }
+
+    /// <summary>逐筆套用收回與編輯，回傳可以確認的 WebhookEventId。任何失敗都只讓那一筆
+    /// 不被確認，不往外拋——否則一般訊息跟著不被確認，新訊息進不來。</summary>
+    private async Task<List<string>> ApplySideEventsAsync(
+        EdgePollResponse response, CancellationToken cancellationToken)
+    {
+        var acknowledged = new List<string>();
+        foreach (var item in response.SideEvents ?? [])
+        {
+            try
+            {
+                var sideEvent = JsonSerializer.Deserialize<SideEvent>(item.PayloadJson)
+                    ?? throw new InvalidOperationException("payload 反序列化為 null。");
+
+                // 跟推送端點同一道檢查：內容有問題的重送不會變好
+                if (!sideEvent.IsValid())
+                {
+                    logger.LogError(
+                        "Edge 送來的收回／編輯 {WebhookEventId} 內容不合法，丟棄。", item.WebhookEventId);
+                    acknowledged.Add(item.WebhookEventId);
+                    continue;
+                }
+
+                // 每筆一個 scope：前一筆失敗殘留在 DbContext 的追蹤狀態不會拖累這一筆
+                using var scope = scopeFactory.CreateScope();
+                var sink = scope.ServiceProvider.GetRequiredService<IIngestSink>();
+                if (await sink.SubmitSideEventAsync(sideEvent, cancellationToken) != SideEventOutcome.Unsupported)
+                {
+                    acknowledged.Add(item.WebhookEventId);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                var now = timeProvider.GetUtcNow();
+                if (_lastSideEventFailureWarningAt is not { } last || now - last >= TimeSpan.FromMinutes(10))
+                {
+                    _lastSideEventFailureWarningAt = now;
+                    logger.LogWarning(ex,
+                        "套用 Edge 送來的收回／編輯 {WebhookEventId} 失敗，不確認、下一輪重試；" +
+                        "這則告警每 10 分鐘最多記一次。", item.WebhookEventId);
                 }
             }
         }

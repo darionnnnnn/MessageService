@@ -57,6 +57,17 @@ public class FakeIngestSink : IIngestSink
         return results;
     }
 
+    public List<SideEvent> SubmittedSideEvents { get; } = [];
+
+    /// <summary>每次 SubmitSideEventAsync 的行為；要模擬失敗就在裡面拋例外。</summary>
+    public Func<SideEvent, SideEventOutcome> SideEventResponder { get; set; } = _ => SideEventOutcome.Applied;
+
+    public Task<SideEventOutcome> SubmitSideEventAsync(SideEvent sideEvent, CancellationToken cancellationToken)
+    {
+        SubmittedSideEvents.Add(sideEvent);
+        return Task.FromResult(SideEventResponder(sideEvent));
+    }
+
     public Task<IngestResult> SubmitAsync(IngestEnvelope envelope, CancellationToken cancellationToken)
     {
         if (ThrowForWebhookEventId.Remove(envelope.WebhookEventId, out var scopedEx))

@@ -458,10 +458,14 @@ public static class MessageServiceCoreServiceCollectionExtensions
         // 通道狀態：Auto 模式下推送失敗要暫停轉發、每隔一個探測週期再試（見 EdgeChannelState）
         builder.Services.AddSingleton<EdgeChannelState>();
 
+        // 拉取模式的 Edge 沒有轉發器，但仍要能回報收回與編輯的積壓
+        builder.Services.AddSingleton<SideEntryBacklogMonitor>();
+
         // 只有 Edge 的 Pull 模式不註冊轉發器（Edge 從不主動連 Core）：webhook 照收、寫進 outbox，
         // 由 Core 端輪詢取走。Ingest:Channel 對其他角色沒有作用
         if (!(deploymentMode is DeploymentMode.Edge && channel is IngestChannel.Pull))
         {
+            builder.Services.AddSingleton<SideEntryForwarder>();
             builder.Services.AddHostedService<OutboxForwarderService>();
         }
 

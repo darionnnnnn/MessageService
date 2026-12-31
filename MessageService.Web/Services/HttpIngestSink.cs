@@ -122,6 +122,53 @@ public class HttpIngestSink(HttpClient httpClient, ILogger<HttpIngestSink> logge
         return results;
     }
 
+    public async Task<SideEventOutcome> SubmitSideEventAsync(SideEvent sideEvent, CancellationToken cancellationToken)
+    {
+        using var response = await SendSideEventAsync(sideEvent, cancellationToken);
+
+        switch (response.StatusCode)
+        {
+            case HttpStatusCode.OK:
+                var payload = await response.Content.ReadFromJsonAsync<SideEventResponse>(cancellationToken);
+                return payload?.Result == "applied" ? SideEventOutcome.Applied : SideEventOutcome.Unsupported;
+
+            // 舊版 Core 沒有這支端點
+            case HttpStatusCode.NotFound:
+            case HttpStatusCode.MethodNotAllowed:
+                return SideEventOutcome.Unsupported;
+
+            case HttpStatusCode.BadRequest:
+                return SideEventOutcome.Rejected;
+
+            default:
+                throw new InvalidOperationException(
+                    $"Ingest API returned {(int)response.StatusCode} for side event {sideEvent.WebhookEventId}");
+        }
+    }
+
+    private async Task<HttpResponseMessage> SendSideEventAsync(SideEvent sideEvent, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "api/ingest/side-events")
+        {
+            Content = JsonContent.Create(sideEvent)
+        };
+
+        try
+        {
+            return await httpClient.SendAsync(request, cancellationToken);
+        }
+        catch (HttpRequestException ex)
+        {
+            throw new InvalidOperationException(
+                $"Failed to reach ingest API for side event {sideEvent.WebhookEventId}", ex);
+        }
+        catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new InvalidOperationException(
+                $"Ingest API request timed out for side event {sideEvent.WebhookEventId}", ex);
+        }
+    }
+
     private async Task<HttpResponseMessage> SendAsync(IngestEnvelope envelope, CancellationToken cancellationToken)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, "api/ingest/events")

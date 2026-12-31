@@ -1,6 +1,8 @@
 using MessageService.Models.Line;
 using MessageService.Services;
 using MessageService.Tests.TestSupport;
+using MessageService.Web.Tests.TestSupport;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace MessageService.Tests.Services;
@@ -170,5 +172,69 @@ public class WebhookEventHandlerTests
         await _handler.HandleAsync(new WebhookRequest { Events = [evt] }, CancellationToken.None);
 
         Assert.Equal(2, _outbox.Enqueued.Count);
+    }
+
+    private async Task HandleJsonAsync(string json, ILogger<WebhookEventHandler>? logger = null) =>
+        await new WebhookEventHandler(_outbox, logger ?? NullLogger<WebhookEventHandler>.Instance)
+            .HandleAsync(System.Text.Json.JsonSerializer.Deserialize<WebhookRequest>(json)!, CancellationToken.None);
+
+    [Fact]
+    public async Task OfficialUnsendSample_QueuesUnsendSideEvent()
+    {
+        await HandleJsonAsync(LineWebhookSamples.Unsend);
+
+        Assert.Equal(
+            new SideEvent(SideEvent.UnsendKind, "01FZ74A0TDDPYRVKNK77XKC3ZR", "Ca56f94637c...", "325708",
+                DateTimeOffset.FromUnixTimeMilliseconds(1462629479859), null),
+            Assert.Single(_outbox.SideEvents));
+        Assert.Empty(_outbox.Enqueued);
+    }
+
+    [Fact]
+    public async Task OfficialMessageEditedSample_QueuesEditSideEvent()
+    {
+        await HandleJsonAsync(LineWebhookSamples.MessageEdited);
+
+        Assert.Equal(
+            new SideEvent(SideEvent.EditKind, "01KPW6071XGPXPAF4XCN96XEAN", "Ca56f94637c...", "610830548529053697",
+                DateTimeOffset.FromUnixTimeMilliseconds(1776914799524), "Edited message"),
+            Assert.Single(_outbox.SideEvents));
+        Assert.Empty(_outbox.Enqueued);
+    }
+
+    [Theory]
+    [InlineData("\"type\": \"group\"", "\"type\": \"room\"")]
+    [InlineData("\"type\": \"text\"", "\"type\": \"image\"")]
+    public async Task EditOutsideScope_IsIgnored(string from, string to)
+    {
+        var json = LineWebhookSamples.MessageEdited.Replace(from, to);
+        Assert.NotEqual(LineWebhookSamples.MessageEdited, json);
+
+        await HandleJsonAsync(json);
+
+        Assert.Empty(_outbox.SideEvents);
+        Assert.Empty(_outbox.Enqueued);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(65)]
+    public async Task UnsendWithBlankOrOversizedMessageId_IsDiscardedAndLogged(int length)
+    {
+        var logger = new ListLogger();
+
+        await HandleJsonAsync(LineWebhookSamples.Unsend.Replace("325708", new string('1', length)), logger);
+
+        Assert.Empty(_outbox.SideEvents);
+        Assert.Single(logger.Messages);
+    }
+
+    private sealed class ListLogger : ILogger<WebhookEventHandler>
+    {
+        public List<string> Messages { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            Messages.Add(formatter(state, exception));
     }
 }

@@ -43,10 +43,12 @@ public class OutboxForwarderServiceTests : IDisposable
         HeartbeatOptions? heartbeatOptions = null,
         Microsoft.Extensions.Options.IOptions<IngestOptions>? ingestOptions = null,
         ILogger<OutboxForwarderService>? logger = null,
-        EdgeChannelState? channelState = null) =>
+        EdgeChannelState? channelState = null,
+        IOutboxSignal? signal = null,
+        ILogger<SideEntryBacklogMonitor>? monitorLogger = null) =>
         new(
             _provider.GetRequiredService<IServiceScopeFactory>(),
-            new FakeOutboxSignal(),
+            signal ?? new FakeOutboxSignal(),
             _downloadQueue,
             _profileRefreshQueue,
             channelState != null ? channelState : new EdgeChannelState(
@@ -60,7 +62,23 @@ public class OutboxForwarderServiceTests : IDisposable
             }),
             OptionsFactory.Create(heartbeatOptions != null ? heartbeatOptions : new HeartbeatOptions()),
             ingestOptions != null ? ingestOptions : OptionsFactory.Create(new IngestOptions()),
-            logger != null ? logger : NullLogger<OutboxForwarderService>.Instance);
+            logger != null ? logger : NullLogger<OutboxForwarderService>.Instance,
+            CreateSideForwarder(options, channelState),
+            new SideEntryBacklogMonitor(TimeProvider.System, monitorLogger ?? NullLogger<SideEntryBacklogMonitor>.Instance));
+
+    private SideEntryForwarder CreateSideForwarder(
+        OutboxOptions? options = null,
+        EdgeChannelState? channelState = null,
+        TimeProvider? timeProvider = null,
+        ILogger<SideEntryForwarder>? logger = null) =>
+        new(
+            _provider.GetRequiredService<IServiceScopeFactory>(),
+            channelState ?? new EdgeChannelState(
+                OptionsFactory.Create(new DeploymentOptions()), OptionsFactory.Create(new IngestOptions()),
+                TimeProvider.System),
+            OptionsFactory.Create(options ?? new OutboxOptions()),
+            timeProvider ?? TimeProvider.System,
+            logger ?? NullLogger<SideEntryForwarder>.Instance);
 
     private static IngestEnvelope SampleEnvelope(string webhookEventId = "evt-1") => new(
         WebhookEventId: webhookEventId,
@@ -449,7 +467,8 @@ public class OutboxForwarderServiceTests : IDisposable
         Assert.Contains(logger.Infos, m => m.Contains("已被 Core 的輪詢取走"));
     }
 
-    private sealed class CapturingLogger : ILogger<OutboxForwarderService>
+    private sealed class CapturingLogger :
+        ILogger<OutboxForwarderService>, ILogger<SideEntryForwarder>, ILogger<SideEntryBacklogMonitor>
     {
         public List<string> Errors { get; } = [];
         public List<string> Warnings { get; } = [];
@@ -559,5 +578,411 @@ public class OutboxForwarderServiceTests : IDisposable
         Assert.True(processedAny);
         Assert.NotEmpty(logger.Warnings);
         Assert.All(logger.Warnings, msg => Assert.Contains("未設定 Ingest:BaseUrl", msg));
+    }
+
+    // ==== 收回與編輯（SideEntries） ====
+
+    private sealed class FakeTimeProvider : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    private static SideEvent SampleSideEvent(string webhookEventId) => new(
+        SideEvent.UnsendKind, webhookEventId, "G1", "m1", DateTimeOffset.FromUnixTimeMilliseconds(1700000000000), null);
+
+    private async Task SeedSideEntryAsync(string webhookEventId, DateTimeOffset? createdAt = null, string? payload = null)
+    {
+        using var scope = _provider.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<OutboxDbContext>();
+        dbContext.SideEntries.Add(new SideEntry
+        {
+            WebhookEventId = webhookEventId,
+            Kind = SideEvent.UnsendKind,
+            PayloadJson = payload ?? System.Text.Json.JsonSerializer.Serialize(SampleSideEvent(webhookEventId)),
+            CreatedAt = createdAt ?? DateTimeOffset.UtcNow
+        });
+        await dbContext.SaveChangesAsync();
+    }
+
+    private async Task<List<SideEntry>> GetSideEntriesAsync()
+    {
+        using var scope = _provider.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<OutboxDbContext>();
+        return await dbContext.SideEntries.AsNoTracking().OrderBy(e => e.Id).ToListAsync();
+    }
+
+    private async Task CheckBacklogAsync(SideEntryBacklogMonitor monitor)
+    {
+        using var scope = _provider.CreateScope();
+        await monitor.CheckAsync(scope.ServiceProvider.GetRequiredService<OutboxDbContext>(), CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task SideEntry_Applied_IsDeletedAndReturnsTrue()
+    {
+        await SeedSideEntryAsync("evt-side");
+
+        Assert.True(await CreateSideForwarder().ProcessBatchAsync(CancellationToken.None));
+
+        Assert.Equal(SampleSideEvent("evt-side"), Assert.Single(_sink.SubmittedSideEvents));
+        Assert.Empty(await GetSideEntriesAsync());
+    }
+
+    [Fact]
+    public async Task SideEntry_Rejected_IsDeadLetteredAndLogsError()
+    {
+        await SeedSideEntryAsync("evt-bad");
+        _sink.SideEventResponder = _ => SideEventOutcome.Rejected;
+        var logger = new CapturingLogger();
+
+        Assert.True(await CreateSideForwarder(logger: logger).ProcessBatchAsync(CancellationToken.None));
+
+        var entry = Assert.Single(await GetSideEntriesAsync());
+        Assert.NotNull(entry.DeadLetteredAt);
+        Assert.Equal(1, entry.Attempts);
+        Assert.Single(logger.Errors);
+    }
+
+    [Fact]
+    public async Task SideEntry_UnreadablePayload_IsDeadLetteredWithoutSubmitting()
+    {
+        await SeedSideEntryAsync("evt-garbled", payload: "{not json");
+        var logger = new CapturingLogger();
+
+        Assert.True(await CreateSideForwarder(logger: logger).ProcessBatchAsync(CancellationToken.None));
+
+        Assert.NotNull(Assert.Single(await GetSideEntriesAsync()).DeadLetteredAt);
+        Assert.Empty(_sink.SubmittedSideEvents);
+        Assert.Single(logger.Errors);
+    }
+
+    [Fact]
+    public async Task SideEntry_Unsupported_BacksOffContinuesAndReturnsFalse()
+    {
+        await SeedSideEntryAsync("evt-1");
+        await SeedSideEntryAsync("evt-2");
+        _sink.SideEventResponder = _ => SideEventOutcome.Unsupported;
+        var time = new FakeTimeProvider();
+        var logger = new CapturingLogger();
+        var forwarder = CreateSideForwarder(timeProvider: time, logger: logger);
+
+        Assert.False(await forwarder.ProcessBatchAsync(CancellationToken.None));
+
+        Assert.Equal(2, _sink.SubmittedSideEvents.Count);
+        Assert.Empty(logger.Warnings);
+        Assert.All(await GetSideEntriesAsync(), e =>
+        {
+            Assert.Equal(1, e.Attempts);
+            Assert.Null(e.DeadLetteredAt);
+            Assert.Contains("Core 版本較舊", e.LastError);
+            Assert.Equal(time.Now.AddSeconds(5), e.NextAttemptAt!.Value, TimeSpan.FromMilliseconds(1));
+        });
+        // 退避期間不重送
+        Assert.False(await forwarder.ProcessBatchAsync(CancellationToken.None));
+        Assert.Equal(2, _sink.SubmittedSideEvents.Count);
+    }
+
+    [Fact]
+    public async Task SideEntry_Throws_BacksOffEndsRoundAndDoesNotBlockLaterEntries()
+    {
+        await SeedSideEntryAsync("evt-poison");
+        await SeedSideEntryAsync("evt-next");
+        _sink.SideEventResponder = e => e.WebhookEventId == "evt-poison"
+            ? throw new InvalidOperationException("boom")
+            : SideEventOutcome.Applied;
+        var time = new FakeTimeProvider();
+        var forwarder = CreateSideForwarder(timeProvider: time);
+
+        Assert.False(await forwarder.ProcessBatchAsync(CancellationToken.None));
+
+        Assert.Single(_sink.SubmittedSideEvents);
+        var entries = await GetSideEntriesAsync();
+        Assert.Equal(1, entries[0].Attempts);
+        Assert.Equal("boom", entries[0].LastError);
+        Assert.NotNull(entries[0].NextAttemptAt);
+        Assert.Equal(0, entries[1].Attempts);
+
+        // 下一輪：永遠失敗的那筆在退避中，後面的照送
+        Assert.True(await forwarder.ProcessBatchAsync(CancellationToken.None));
+        Assert.Equal("evt-poison", Assert.Single(await GetSideEntriesAsync()).WebhookEventId);
+    }
+
+    [Fact]
+    public async Task SideEntry_RespectsBatchSize()
+    {
+        await SeedSideEntryAsync("evt-1");
+        await SeedSideEntryAsync("evt-2");
+
+        await CreateSideForwarder(new OutboxOptions { BatchSize = 1 }).ProcessBatchAsync(CancellationToken.None);
+
+        Assert.Equal("evt-2", Assert.Single(await GetSideEntriesAsync()).WebhookEventId);
+    }
+
+    [Fact]
+    public async Task SideEntry_DeletedByAckMidFlight_DoesNotThrow()
+    {
+        await SeedSideEntryAsync("evt-taken");
+        _sink.SideEventResponder = _ =>
+        {
+            using var scope = _provider.CreateScope();
+            scope.ServiceProvider.GetRequiredService<OutboxDbContext>().SideEntries.ExecuteDelete();
+            return SideEventOutcome.Unsupported;
+        };
+
+        Assert.False(await CreateSideForwarder().ProcessBatchAsync(CancellationToken.None));
+
+        Assert.Empty(await GetSideEntriesAsync());
+    }
+
+    [Fact]
+    public async Task SideEntry_PushPaused_NotSentAndProbeIsNotConsumed()
+    {
+        var time = new FakeTimeProvider();
+        var state = new EdgeChannelState(
+            OptionsFactory.Create(new DeploymentOptions { Mode = DeploymentMode.Edge }),
+            OptionsFactory.Create(new IngestOptions
+            {
+                Channel = IngestChannel.Auto, PullActivationSeconds = 1, ChannelProbeIntervalMinutes = 60
+            }),
+            time);
+        state.MarkPushFailed();
+        time.Now = time.Now.AddSeconds(2);
+        state.MarkPushFailed();
+        Assert.True(state.PushPaused);
+        await SeedSideEntryAsync("evt-side");
+        await SeedEntryAsync(SampleEnvelope("evt-regular"));
+
+        // 探測週期已到：side 這邊仍不送，也不能把這次探測用掉
+        time.Now = time.Now.AddMinutes(61);
+        Assert.False(await CreateSideForwarder(channelState: state).ProcessBatchAsync(CancellationToken.None));
+        Assert.Empty(_sink.SubmittedSideEvents);
+
+        Assert.True(await CreateForwarder(channelState: state).ProcessBatchAsync(CancellationToken.None));
+        Assert.Single(_sink.Submitted);
+    }
+
+    [Fact]
+    public async Task SideEntry_PullChannelEdge_NotSent()
+    {
+        await SeedSideEntryAsync("evt-side");
+        var state = new EdgeChannelState(
+            OptionsFactory.Create(new DeploymentOptions { Mode = DeploymentMode.Edge }),
+            OptionsFactory.Create(new IngestOptions { Channel = IngestChannel.Pull }),
+            TimeProvider.System);
+
+        Assert.False(await CreateSideForwarder(channelState: state).ProcessBatchAsync(CancellationToken.None));
+        Assert.Empty(_sink.SubmittedSideEvents);
+    }
+
+    [Fact]
+    public async Task SideEntry_UnsupportedForAnHour_WarnsOnceAndRegularMessagesStillFlow()
+    {
+        var time = new FakeTimeProvider();
+        var logger = new CapturingLogger();
+        var monitor = new SideEntryBacklogMonitor(time, logger);
+        var side = CreateSideForwarder(timeProvider: time, logger: logger);
+        var regular = CreateForwarder();
+        _sink.SideEventResponder = _ => SideEventOutcome.Unsupported;
+        await SeedSideEntryAsync("evt-side", createdAt: time.Now);
+        time.Now = time.Now.AddMinutes(2);
+
+        for (var i = 0; i < 12; i++)
+        {
+            await SeedEntryAsync(SampleEnvelope($"evt-regular-{i}"));
+            await regular.ProcessBatchAsync(CancellationToken.None);
+            await side.ProcessBatchAsync(CancellationToken.None);
+            await CheckBacklogAsync(monitor);
+            time.Now = time.Now.AddMinutes(5);
+        }
+
+        Assert.Equal(12, _sink.Submitted.Count);
+        Assert.Equal(12, _sink.SubmittedSideEvents.Count);
+        var warning = Assert.Single(logger.Warnings);
+        Assert.Contains("1 筆", warning);
+        Assert.Contains("2 分鐘", warning);
+
+        await CheckBacklogAsync(monitor);
+        Assert.Equal(2, logger.Warnings.Count);
+        Assert.Contains("Core 版本較舊", logger.Warnings[1]);
+    }
+
+    [Fact]
+    public async Task BacklogMonitor_UnderOneMinute_Silent()
+    {
+        var time = new FakeTimeProvider();
+        var logger = new CapturingLogger();
+        var monitor = new SideEntryBacklogMonitor(time, logger);
+        await SeedSideEntryAsync("evt-side", createdAt: time.Now);
+        time.Now = time.Now.AddSeconds(59);
+
+        await CheckBacklogAsync(monitor);
+        await CreateSideForwarder().ProcessBatchAsync(CancellationToken.None);
+        await CheckBacklogAsync(monitor);
+
+        Assert.Empty(logger.Warnings);
+        Assert.Empty(logger.Infos);
+    }
+
+    [Fact]
+    public async Task BacklogMonitor_Drained_LogsInformationOnce_AndKeepsHourlyLimit()
+    {
+        var time = new FakeTimeProvider();
+        var logger = new CapturingLogger();
+        var monitor = new SideEntryBacklogMonitor(time, logger);
+        await SeedSideEntryAsync("evt-1", createdAt: time.Now.AddMinutes(-5));
+        await CheckBacklogAsync(monitor);
+        await CreateSideForwarder().ProcessBatchAsync(CancellationToken.None);
+
+        await CheckBacklogAsync(monitor);
+        await CheckBacklogAsync(monitor);
+
+        Assert.Contains("已全部送出", Assert.Single(logger.Infos));
+
+        await SeedSideEntryAsync("evt-2", createdAt: time.Now.AddMinutes(-5));
+        await CheckBacklogAsync(monitor);
+        Assert.Single(logger.Warnings);
+    }
+
+    private async Task DeadLetterSideEntriesAsync()
+    {
+        using var scope = _provider.CreateScope();
+        DateTimeOffset? now = DateTimeOffset.UtcNow;
+        await scope.ServiceProvider.GetRequiredService<OutboxDbContext>().SideEntries
+            .ExecuteUpdateAsync(s => s.SetProperty(e => e.DeadLetteredAt, now));
+    }
+
+    [Fact]
+    public async Task BacklogMonitor_OnlyDeadLetters_Silent()
+    {
+        var logger = new CapturingLogger();
+        await SeedSideEntryAsync("evt-dead", createdAt: DateTimeOffset.UtcNow.AddMinutes(-5));
+        await DeadLetterSideEntriesAsync();
+
+        await CheckBacklogAsync(new SideEntryBacklogMonitor(TimeProvider.System, logger));
+
+        Assert.Empty(logger.Warnings);
+        Assert.Empty(logger.Infos);
+    }
+
+    [Fact]
+    public async Task BacklogMonitor_RemainingBecomeDeadLetters_LogsDrainedOnce()
+    {
+        var logger = new CapturingLogger();
+        var monitor = new SideEntryBacklogMonitor(TimeProvider.System, logger);
+        await SeedSideEntryAsync("evt-side", createdAt: DateTimeOffset.UtcNow.AddMinutes(-5));
+        await CheckBacklogAsync(monitor);
+        // 從未送出過的積壓（拉取模式的 Edge）要提示可能的原因
+        Assert.Contains("版本支援收回與編輯", Assert.Single(logger.Warnings));
+        await DeadLetterSideEntriesAsync();
+
+        await CheckBacklogAsync(monitor);
+        await CheckBacklogAsync(monitor);
+
+        Assert.Contains("已全部送出", Assert.Single(logger.Infos));
+    }
+
+    [Fact]
+    public async Task LogDeadLetterCountAsync_DeadSideEntry_LogsSeparateWarning()
+    {
+        await SeedSideEntryAsync("evt-bad", payload: "{not json");
+        await CreateSideForwarder().ProcessBatchAsync(CancellationToken.None);
+        var logger = new CapturingLogger();
+
+        await CreateForwarder(logger: logger).LogDeadLetterCountAsync(CancellationToken.None);
+
+        Assert.Contains("unsend/edit", Assert.Single(logger.Warnings));
+    }
+
+    /// <summary>真的跑背景迴圈，直到條件成立或逾時。停止後才讓呼叫端查資料庫（共用同一條連線）。</summary>
+    private async Task RunLoopUntilAsync(Func<bool> done, OutboxForwarderService? forwarder = null)
+    {
+        forwarder ??= CreateForwarder(signal: new OutboxSignal());
+        await forwarder.StartAsync(CancellationToken.None);
+        for (var i = 0; i < 100 && !done(); i++)
+        {
+            await Task.Delay(50);
+        }
+        await Task.Delay(100);
+        await forwarder.StopAsync(CancellationToken.None);
+    }
+
+    private async Task DropTableAsync(string table)
+    {
+        using var command = _connection.CreateCommand();
+        command.CommandText = $"DROP TABLE {table}";
+        await command.ExecuteNonQueryAsync();
+    }
+
+    [Fact]
+    public async Task Loop_PushPaused_StillChecksSideBacklog()
+    {
+        var time = new FakeTimeProvider();
+        var state = new EdgeChannelState(
+            OptionsFactory.Create(new DeploymentOptions { Mode = DeploymentMode.Edge }),
+            OptionsFactory.Create(new IngestOptions { Channel = IngestChannel.Auto, PullActivationSeconds = 1 }),
+            time);
+        state.MarkPushFailed();
+        time.Now = time.Now.AddSeconds(2);
+        state.MarkPushFailed();
+        Assert.True(state.PushPaused);
+        await SeedSideEntryAsync("evt-side", createdAt: DateTimeOffset.UtcNow.AddMinutes(-5));
+        var logger = new CapturingLogger();
+
+        await RunLoopUntilAsync(
+            () => logger.Warnings.Count > 0,
+            CreateForwarder(channelState: state, signal: new OutboxSignal(), monitorLogger: logger));
+
+        Assert.Contains("尚未送出", Assert.Single(logger.Warnings));
+        Assert.Empty(_sink.SubmittedSideEvents);
+    }
+
+    [Fact]
+    public async Task Loop_MoreThanOneBatchAndNoSideEntries_ContinuesWithoutWaiting()
+    {
+        for (var i = 0; i < 3; i++)
+        {
+            await SeedEntryAsync(SampleEnvelope($"evt-{i}"));
+        }
+
+        // 沒有人按門鈴、輪詢間隔遠長於等待上限：只有「有處理到就立刻再跑」能送完
+        await RunLoopUntilAsync(
+            () => _sink.Submitted.Count >= 3,
+            CreateForwarder(new OutboxOptions { BatchSize = 1, PollIntervalSeconds = 60 }, signal: new OutboxSignal()));
+
+        Assert.Equal(3, _sink.Submitted.Count);
+    }
+
+    [Fact]
+    public async Task Loop_NoRegularMessages_StillSendsSideEntries()
+    {
+        await SeedSideEntryAsync("evt-side");
+
+        await RunLoopUntilAsync(() => _sink.SubmittedSideEvents.Count > 0);
+
+        Assert.Single(_sink.SubmittedSideEvents);
+        Assert.Empty(await GetSideEntriesAsync());
+    }
+
+    [Fact]
+    public async Task Loop_RegularPartThrows_SideEntriesStillSent()
+    {
+        await SeedSideEntryAsync("evt-side");
+        await DropTableAsync("Entries");
+
+        await RunLoopUntilAsync(() => _sink.SubmittedSideEvents.Count > 0);
+
+        Assert.Single(_sink.SubmittedSideEvents);
+    }
+
+    [Fact]
+    public async Task Loop_SidePartThrows_RegularMessagesStillSent()
+    {
+        await SeedEntryAsync(SampleEnvelope("evt-regular"));
+        await DropTableAsync("SideEntries");
+
+        await RunLoopUntilAsync(() => _sink.Submitted.Count > 0);
+
+        Assert.Single(_sink.Submitted);
     }
 }

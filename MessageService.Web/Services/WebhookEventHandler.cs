@@ -24,11 +24,32 @@ public class WebhookEventHandler(
 
     private async Task HandleEventAsync(WebhookEvent webhookEvent, CancellationToken cancellationToken)
     {
-        if (webhookEvent.Type != "message"
-            || webhookEvent.Source?.Type != "group"
+        if (webhookEvent.Source?.Type != "group"
             || webhookEvent.Source.GroupId is null
+            || webhookEvent.WebhookEventId is null)
+        {
+            return;
+        }
+
+        if (webhookEvent.Type == "unsend")
+        {
+            await EnqueueSideEventAsync(webhookEvent, SideEvent.UnsendKind,
+                webhookEvent.Unsend?.MessageId, text: null, cancellationToken);
+            return;
+        }
+
+        if (webhookEvent.Type == "messageEdited")
+        {
+            if (webhookEvent.Message?.Type == "text")
+            {
+                await EnqueueSideEventAsync(webhookEvent, SideEvent.EditKind,
+                    webhookEvent.Message.Id, webhookEvent.Message.Text, cancellationToken);
+            }
+            return;
+        }
+
+        if (webhookEvent.Type != "message"
             || webhookEvent.Message is null
-            || webhookEvent.WebhookEventId is null
             || webhookEvent.Message.Type is not { } messageType
             || !SupportedTypes.Contains(messageType))
         {
@@ -61,5 +82,28 @@ public class WebhookEventHandler(
 
         logger.LogInformation("Queued {MessageType} message {LineMessageId} from group {GroupId} to outbox",
             messageType, envelope.LineMessageId, envelope.GroupId);
+    }
+
+    private async Task EnqueueSideEventAsync(
+        WebhookEvent webhookEvent, string kind, string? lineMessageId, string? text, CancellationToken cancellationToken)
+    {
+        var sideEvent = new SideEvent(
+            kind,
+            webhookEvent.WebhookEventId!,
+            webhookEvent.Source!.GroupId!,
+            lineMessageId ?? "",
+            DateTimeOffset.FromUnixTimeMilliseconds(webhookEvent.Timestamp),
+            text);
+        if (!sideEvent.IsValid())
+        {
+            logger.LogWarning("Discarded {Kind} event {WebhookEventId}: missing or oversized message id",
+                kind, sideEvent.WebhookEventId);
+            return;
+        }
+
+        await outboxWriter.EnqueueSideEventAsync(sideEvent, cancellationToken);
+
+        logger.LogInformation("Queued {Kind} of message {LineMessageId} from group {GroupId} to outbox",
+            kind, sideEvent.LineMessageId, sideEvent.GroupId);
     }
 }

@@ -22,7 +22,9 @@ public class EdgeController(
     IContentDownloadQueue contentDownloadQueue,
     IOptions<DeploymentOptions> deploymentOptions,
     IOptions<OutboxOptions> outboxOptions,
-    EdgeProxyStatusProbe edgeProxyProbe) : ControllerBase
+    EdgeProxyStatusProbe edgeProxyProbe,
+    SideEntryBacklogMonitor sideEntryBacklogMonitor,
+    ILogger<EdgeController> logger) : ControllerBase
 {
     [HttpPost("poll")]
     public async Task<ActionResult<EdgePollResponse>> Poll(
@@ -31,6 +33,7 @@ public class EdgeController(
         long? pending = null;
         double? oldestAgeSeconds = null;
         IReadOnlyList<EdgeOutboxItem> messages = [];
+        IReadOnlyList<EdgeOutboxItem>? sideEvents = null;
 
         if (capabilities.ReceivesWebhook)
         {
@@ -47,6 +50,33 @@ public class EdgeController(
                 .Take(outboxOptions.Value.BatchSize)
                 .Select(e => new EdgeOutboxItem(e.WebhookEventId, e.PayloadJson))
                 .ToListAsync(cancellationToken);
+
+            // 沒帶種類的是舊版 Core：它不會處理也不會確認，一筆都不給。同樣不看 NextAttemptAt
+            if (request?.SupportedSideEventKinds is { Count: > 0 } kinds)
+            {
+                sideEvents = await outboxDbContext.SideEntries
+                    .AsNoTracking()
+                    .WhereDeliverable()
+                    .Where(e => kinds.Contains(e.Kind))
+                    .OrderBy(e => e.Id)
+                    .Take(outboxOptions.Value.BatchSize)
+                    .Select(e => new EdgeOutboxItem(e.WebhookEventId, e.PayloadJson))
+                    .ToListAsync(cancellationToken);
+            }
+
+            // 拉取模式的 Edge 沒有轉發服務，積壓在這裡回報
+            try
+            {
+                await sideEntryBacklogMonitor.CheckAsync(outboxDbContext, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Failed to check side entry backlog");
+            }
         }
 
         // 收下 Core 這一輪派的媒體工作。暫存滿時只收下一部分，沒收下的留在 Core 端維持
@@ -85,7 +115,8 @@ public class EdgeController(
             FailedContentIds: staging.DrainFailedIds(),
             ProfileResults: profileStaging.DrainResults(),
             ProxyReachable: proxyStatus.Reachable,
-            ProxyProcessStartedAt: proxyStatus.ProcessStartedAt);
+            ProxyProcessStartedAt: proxyStatus.ProcessStartedAt,
+            SideEvents: sideEvents);
 
         return Ok(response);
     }
@@ -106,6 +137,9 @@ public class EdgeController(
         }
 
         await outboxDbContext.Entries
+            .Where(e => ids.Contains(e.WebhookEventId))
+            .ExecuteDeleteAsync(cancellationToken);
+        await outboxDbContext.SideEntries
             .Where(e => ids.Contains(e.WebhookEventId))
             .ExecuteDeleteAsync(cancellationToken);
 
@@ -142,7 +176,9 @@ public record EdgePollRequest(
     /// <summary>Core 這一輪要派給 Edge 下載的媒體工作。</summary>
     IReadOnlyList<ContentWorkItem> ContentWork,
     /// <summary>Core 這一輪要派給 Edge 刷新的名稱／頭貼工作（含 Core 算好的 staleness）。</summary>
-    IReadOnlyList<EdgeProfileWorkItem> ProfileWork);
+    IReadOnlyList<EdgeProfileWorkItem> ProfileWork,
+    /// <summary>Core 套用得了的收回／編輯種類；舊版 Core 不帶。</summary>
+    IReadOnlyList<string>? SupportedSideEventKinds = null);
 
 public record EdgePollResponse(
     string Role,
@@ -161,7 +197,10 @@ public record EdgePollResponse(
     /// <summary>這台 Edge 對它所使用的 EdgeProxy 的探測結果：是否可連線。</summary>
     bool? ProxyReachable = null,
     /// <summary>這台 Edge 對它所使用的 EdgeProxy 的探測結果：行程啟動時間。</summary>
-    DateTimeOffset? ProxyProcessStartedAt = null);
+    DateTimeOffset? ProxyProcessStartedAt = null,
+    /// <summary>尚未送出的收回與編輯（PayloadJson 是 SideEvent）。舊版 Edge 不回；
+    /// 請求沒帶種類時也是 null。</summary>
+    IReadOnlyList<EdgeOutboxItem>? SideEvents = null);
 
 public record EdgeOutboxItem(
     string WebhookEventId,

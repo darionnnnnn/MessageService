@@ -20,7 +20,9 @@ public class OutboxForwarderService(
     IOptions<OutboxOptions> options,
     IOptions<HeartbeatOptions> heartbeatOptions,
     IOptions<IngestOptions> ingestOptions,
-    ILogger<OutboxForwarderService> logger) : BackgroundService
+    ILogger<OutboxForwarderService> logger,
+    SideEntryForwarder sideEntryForwarder,
+    SideEntryBacklogMonitor sideEntryBacklogMonitor) : BackgroundService
 {
     private static readonly TimeSpan DeadLetterCheckInterval = TimeSpan.FromHours(1);
 
@@ -46,6 +48,35 @@ public class OutboxForwarderService(
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 logger.LogError(ex, "Unexpected error while forwarding outbox entries");
+            }
+
+            // 收回與編輯跟一般訊息各自攔截例外，任一邊出錯不影響另一邊
+            try
+            {
+                processedAny |= await sideEntryForwarder.ProcessBatchAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Unexpected error while forwarding side entries");
+            }
+
+            try
+            {
+                using var scope = scopeFactory.CreateScope();
+                await sideEntryBacklogMonitor.CheckAsync(
+                    scope.ServiceProvider.GetRequiredService<OutboxDbContext>(), stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Failed to check side entry backlog");
             }
 
             if (DateTimeOffset.UtcNow >= nextDeadLetterCheck)
@@ -88,6 +119,14 @@ public class OutboxForwarderService(
             logger.LogWarning(
                 "Outbox has {Count} dead-lettered entries awaiting manual review (see LastError column in outbox.db)",
                 deadLetterCount);
+        }
+
+        var deadSideEntryCount = await dbContext.SideEntries.CountAsync(e => e.DeadLetteredAt != null, cancellationToken);
+        if (deadSideEntryCount > 0)
+        {
+            logger.LogWarning(
+                "Outbox has {Count} dead-lettered unsend/edit events awaiting manual review (see LastError column of SideEntries in outbox.db)",
+                deadSideEntryCount);
         }
 
         // P0 那類「批次 ingest 撞重複鍵 500，Edge outbox 永久卡死但完全沒有告警」的情況——
@@ -239,7 +278,7 @@ public class OutboxForwarderService(
             {
                 entry.Attempts++;
                 entry.LastError = "Batch response did not mention this entry";
-                entry.NextAttemptAt = now + ComputeBackoff(entry.Attempts);
+                entry.NextAttemptAt = now + _options.ComputeBackoff(entry.Attempts);
                 logger.LogWarning(
                     "Outbox entry {Id} (WebhookEventId {WebhookEventId}) was not mentioned in the batch response, retrying at backoff",
                     entry.Id, entry.WebhookEventId);
@@ -253,7 +292,7 @@ public class OutboxForwarderService(
             {
                 entry.Attempts++;
                 entry.LastError = batchFailure!.Message;
-                entry.NextAttemptAt = now + ComputeBackoff(entry.Attempts);
+                entry.NextAttemptAt = now + _options.ComputeBackoff(entry.Attempts);
             }
 
             // 整批連不上對端：在 Auto 模式下暫停推送，改由 Core 端輪詢接手，
@@ -307,15 +346,5 @@ public class OutboxForwarderService(
             // 只重試一次：再衝突就讓它往外拋，由 ExecuteAsync 既有的 ERROR 接住
             await dbContext.SaveChangesAsync(cancellationToken);
         }
-    }
-
-    private TimeSpan ComputeBackoff(int attempts)
-    {
-        // 指數退避：第 N 次失敗延遲 BaseRetryDelaySeconds × 2^(N-1)，封頂 MaxRetryDelaySeconds。
-        // attempts 很大時 Math.Pow 會趨近 double.PositiveInfinity，Math.Min 仍會正確封頂，
-        // 不需要額外的溢位保護。
-        var exponentialSeconds = _options.BaseRetryDelaySeconds * Math.Pow(2, attempts - 1);
-        var seconds = Math.Min(exponentialSeconds, _options.MaxRetryDelaySeconds);
-        return TimeSpan.FromSeconds(seconds);
     }
 }

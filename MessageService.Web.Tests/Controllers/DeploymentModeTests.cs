@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using MessageService.Controllers;
 using MessageService.Data;
@@ -764,6 +765,29 @@ public class DeploymentModeTests : IDisposable
     }
 
     [Fact]
+    public async Task EdgeMode_LegacyCorePollBody_ReturnsOkWithoutSideEvents()
+    {
+        using var factory = CreateFactory(builder =>
+        {
+            builder.UseSetting("Deployment:Mode", "Edge");
+            builder.UseSetting("Line:ChannelSecret", "secret");
+            builder.UseSetting("Ingest:BaseUrl", "https://core-host.example");
+            builder.UseSetting("Ingest:ApiKey", "test-key");
+            builder.UseSetting("Ingest:Channel", "Pull");
+            builder.UseSetting("ConnectionStrings:Outbox", $"Data Source={_outboxPath}");
+        });
+        using var client = factory.CreateClient();
+        client.DefaultRequestHeaders.Add("X-Ingest-Key", "test-key");
+
+        var response = await client.PostAsync("/api/edge/poll",
+            new StringContent("""{"contentWork":[],"profileWork":[]}""", Encoding.UTF8, "application/json"));
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal(JsonValueKind.Null, json.RootElement.GetProperty("sideEvents").ValueKind);
+    }
+
+    [Fact]
     public async Task EdgeMode_ChannelAuto_MissingApiKey_ReturnsNotFound()
     {
         var ingestOptions = new IngestOptions
@@ -1376,6 +1400,41 @@ public class DeploymentModeTests : IDisposable
         Assert.Equal("http://192.0.2.10/MSLine/line/sticker/", stickerClient.BaseAddress?.ToString());
         Assert.Equal("http://192.0.2.10/MSLine/line/api/", profileClient.BaseAddress?.ToString());
     }
+
+    [Theory]
+    [InlineData("AllInOne", "Auto", true)]
+    [InlineData("Edge", "Auto", true)]
+    [InlineData("Edge", "Pull", false)]
+    public void SideEntryComponents_FollowOutboxRoles(string mode, string channel, bool hasForwarder)
+    {
+        using var factory = CreateFactory(builder =>
+        {
+            builder.UseSetting("Deployment:Mode", mode);
+            builder.UseSetting("Ingest:Channel", channel);
+            builder.UseSetting("Ingest:BaseUrl", "https://core-host.example");
+            builder.UseSetting("Ingest:ApiKey", "test-key");
+            builder.UseSetting("Line:ChannelSecret", "secret");
+            builder.UseSetting("Heartbeat:Enabled", "false");
+            builder.UseSetting("ConnectionStrings:Sqlite", $"Data Source={_dbPath}");
+            builder.UseSetting("EdgeAdmin:AllowPlaintextSettings", "true");
+        });
+
+        Assert.NotNull(factory.Services.GetService<SideEntryBacklogMonitor>());
+        Assert.Equal(hasForwarder, factory.Services.GetService<SideEntryForwarder>() is not null);
+    }
+
+    [Fact]
+    public void SideEntryComponents_CoreWithoutOutboxFile_AreNotRegistered()
+    {
+        using var factory = CreateFactory(builder =>
+        {
+            builder.UseSetting("Deployment:Mode", "Core");
+            builder.UseSetting("Ingest:ApiKey", "test-key");
+            builder.UseSetting("Heartbeat:Enabled", "false");
+            builder.UseSetting("ConnectionStrings:Sqlite", $"Data Source={_dbPath}");
+        });
+
+        Assert.Null(factory.Services.GetService<SideEntryBacklogMonitor>());
+        Assert.Null(factory.Services.GetService<SideEntryForwarder>());
+    }
 }
-
-

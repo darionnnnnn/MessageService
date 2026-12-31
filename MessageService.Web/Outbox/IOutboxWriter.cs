@@ -8,4 +8,6 @@ namespace MessageService.Outbox;
 public interface IOutboxWriter
 {
     Task EnqueueAsync(IngestEnvelope envelope, CancellationToken cancellationToken);
+
+    Task EnqueueSideEventAsync(SideEvent sideEvent, CancellationToken cancellationToken);
 }

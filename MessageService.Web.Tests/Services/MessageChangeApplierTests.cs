@@ -65,6 +65,18 @@ public class MessageChangeApplierTests : IDisposable
 
     private Task SubmitAsync(SideEvent sideEvent) => _applier.SubmitAsync(sideEvent, CancellationToken.None);
 
+    /// <summary>拉取時告訴 Edge 的種類清單要跟套用端的判斷一致。</summary>
+    [Fact]
+    public async Task SupportedKinds_MatchesWhatApplierHandles()
+    {
+        foreach (var kind in SideEvent.SupportedKinds)
+        {
+            Assert.True(await _applier.SubmitAsync(Unsend() with { Kind = kind }, CancellationToken.None), kind);
+        }
+
+        Assert.Equal(Enum.GetValues<MessageChangeKind>().Length, SideEvent.SupportedKinds.Distinct().Count());
+    }
+
     [Fact]
     public async Task Unsend_SetsUnsentAtAndChangeSeq_KeepsText()
     {

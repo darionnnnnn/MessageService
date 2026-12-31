@@ -107,6 +107,8 @@ public static class MessageServiceDatabaseMigrationExtensions
             // 必須先去重才能補建唯一索引，見 EnsureWebhookEventIdUniqueIndex 說明
             OutboxSchemaUpgrader.EnsureWebhookEventIdUniqueIndex(outboxConnectionString, registration.SqliteBusyTimeoutMs);
 
+            OutboxSchemaUpgrader.EnsureSideEntriesTable(outboxConnectionString, registration.SqliteBusyTimeoutMs);
+
             // webhook 執行緒寫、forwarder 執行緒讀刪；rollback journal 模式下兩邊會互相 block
             // （由 Database:SqliteBusyTimeoutMs 明確設定 busy_timeout，預設 30 秒），WAL 讓讀寫不互相阻塞
             OutboxSchemaUpgrader.EnableWalMode(outboxConnectionString, registration.SqliteBusyTimeoutMs);

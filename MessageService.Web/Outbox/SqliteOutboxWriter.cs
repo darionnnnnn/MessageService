@@ -6,7 +6,8 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace MessageService.Outbox;
 
-public class SqliteOutboxWriter(IServiceScopeFactory scopeFactory, IOutboxSignal signal) : IOutboxWriter
+public class SqliteOutboxWriter(
+    IServiceScopeFactory scopeFactory, IOutboxSignal signal, TimeProvider timeProvider) : IOutboxWriter
 {
     // SQLITE_CONSTRAINT_UNIQUE——比對延伸錯誤碼而非只看 SqliteErrorCode==19（SQLITE_CONSTRAINT
     // 的通用主碼），NOT NULL／CHECK／FOREIGN KEY 違反也會是主碼 19，只看主碼會把那些也誤判成
@@ -25,9 +26,30 @@ public class SqliteOutboxWriter(IServiceScopeFactory scopeFactory, IOutboxSignal
         {
             WebhookEventId = envelope.WebhookEventId,
             PayloadJson = JsonSerializer.Serialize(envelope),
-            CreatedAt = DateTimeOffset.UtcNow
+            CreatedAt = timeProvider.GetUtcNow()
         });
 
+        await SaveAsync(dbContext, cancellationToken);
+    }
+
+    public async Task EnqueueSideEventAsync(SideEvent sideEvent, CancellationToken cancellationToken)
+    {
+        using var scope = scopeFactory.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<OutboxDbContext>();
+
+        dbContext.SideEntries.Add(new SideEntry
+        {
+            WebhookEventId = sideEvent.WebhookEventId,
+            Kind = sideEvent.Kind,
+            PayloadJson = JsonSerializer.Serialize(sideEvent),
+            CreatedAt = timeProvider.GetUtcNow()
+        });
+
+        await SaveAsync(dbContext, cancellationToken);
+    }
+
+    private async Task SaveAsync(OutboxDbContext dbContext, CancellationToken cancellationToken)
+    {
         try
         {
             await dbContext.SaveChangesAsync(cancellationToken);

@@ -2,11 +2,16 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using MessageService.Controllers;
+using MessageService.Data;
+using MessageService.Outbox;
 using MessageService.Options;
 using MessageService.Services;
 using MessageService.Tests.TestSupport;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using OptionsFactory = Microsoft.Extensions.Options.Options;
 
 namespace MessageService.Tests.Services;
@@ -71,7 +76,8 @@ public class EdgePullServiceTests
         IngestOptions? options = null,
         FakeIngestSink? sink = null,
         FakeContentWorkSource? workSource = null,
-        FakeProfileStore? profileStore = null)
+        FakeProfileStore? profileStore = null,
+        Func<IIngestSink>? sinkFactory = null)
     {
         var requests = new List<HttpRequestMessage>();
         var bodies = new List<string>();
@@ -96,7 +102,7 @@ public class EdgePullServiceTests
         services.AddScoped<IContentWorkSource>(_ => actualWorkSource);
         services.AddScoped<IProfileStore>(_ => actualProfileStore);
         services.AddScoped<IHeartbeatStore>(_ => heartbeatStore);
-        services.AddScoped<IIngestSink>(_ => actualSink);
+        services.AddScoped<IIngestSink>(_ => sinkFactory?.Invoke() ?? actualSink);
         services.AddScoped<IContentDownloadQueue>(_ => downloadQueue);
         services.AddScoped<IProfileRefreshQueue>(_ => new FakeProfileRefreshQueue());
         var provider = services.BuildServiceProvider();
@@ -961,5 +967,225 @@ public class EdgePullServiceTests
         await harness.Service.PollOnceAsync(CancellationToken.None);
         var lastPoll = harness.RequestBodies.Last(b => b.Contains("contentWork", StringComparison.OrdinalIgnoreCase));
         Assert.Contains("\"contentId\":42", lastPoll, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // === 收回與編輯 ===
+
+    private static SideEvent Unsend(string webhookEventId, string lineMessageId = "msg-1") =>
+        new(SideEvent.UnsendKind, webhookEventId, "G1", lineMessageId, DateTimeOffset.UnixEpoch.AddSeconds(10), null);
+
+    private static EdgeOutboxItem SideItem(SideEvent sideEvent) =>
+        new(sideEvent.WebhookEventId, JsonSerializer.Serialize(sideEvent));
+
+    private static Func<HttpRequestMessage, HttpResponseMessage> RespondWith(
+        Func<IReadOnlyList<EdgeOutboxItem>> messages, params EdgeOutboxItem[] sideEvents) =>
+        request => request.RequestUri!.AbsolutePath.EndsWith("/poll")
+            ? new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new EdgePollResponse(
+                    "Edge", "EDGE01", 0, null, messages(), [], [], [], [], SideEvents: sideEvents)),
+            }
+            : new HttpResponseMessage(HttpStatusCode.NoContent);
+
+    private static IReadOnlyList<string> AckedIds(Harness harness, int requestIndex) =>
+        JsonSerializer.Deserialize<EdgeOutboxAckRequest>(
+            harness.RequestBodies[requestIndex], new JsonSerializerOptions(JsonSerializerDefaults.Web))!.WebhookEventIds;
+
+    [Fact]
+    public async Task PollOnceAsync_SendsSupportedSideEventKinds()
+    {
+        var harness = CreateHarness(_ => PollResponse());
+
+        await harness.Service.PollOnceAsync(CancellationToken.None);
+
+        var request = JsonSerializer.Deserialize<EdgePollRequest>(
+            harness.RequestBodies[0], new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        Assert.Equal(SideEvent.SupportedKinds, request.SupportedSideEventKinds);
+    }
+
+    /// <summary>新 Core 對新 Edge：真的 EdgeController、真的 DirectIngestSink，
+    /// 同一批的原訊息、收回、編輯一輪就套上，兩張表都清空。</summary>
+    [Fact]
+    public async Task PollOnceAsync_AgainstRealEdge_AppliesAndAcks_BothTablesEmptied()
+    {
+        using var outboxConnection = SqliteTestDatabase.CreateOpenConnection();
+        using var outbox = new OutboxDbContext(
+            new DbContextOptionsBuilder<OutboxDbContext>().UseSqlite(outboxConnection).Options);
+        outbox.Database.EnsureCreated();
+        await using var writerProvider = new ServiceCollection()
+            .AddDbContext<OutboxDbContext>(o => o.UseSqlite(outboxConnection))
+            .BuildServiceProvider();
+        var writer = new SqliteOutboxWriter(
+            writerProvider.GetRequiredService<IServiceScopeFactory>(), new OutboxSignal(), TimeProvider.System);
+        await writer.EnqueueAsync(SampleEnvelope, CancellationToken.None);
+        await writer.EnqueueSideEventAsync(Unsend("side-unsend"), CancellationToken.None);
+        await writer.EnqueueSideEventAsync(
+            Unsend("side-edit") with { Kind = SideEvent.EditKind, Text = "edited" }, CancellationToken.None);
+
+        using var dbConnection = SqliteTestDatabase.CreateOpenConnection();
+        var dbOptions = new DbContextOptionsBuilder<MessageDbContext>().UseSqlite(dbConnection).Options;
+        using var db = new MessageDbContext(dbOptions);
+        db.Database.EnsureCreated();
+
+        var controller = new EdgeController(
+            outbox,
+            DeploymentCapabilities.Derive(DeploymentMode.Edge, new LineOptions(), new ViewerOptions(), new IngestOptions()),
+            new EdgeContentStaging(OptionsFactory.Create(new IngestOptions())),
+            new EdgeProfileStaging(),
+            new FakeProfileRefreshQueue(),
+            new FakeContentDownloadQueue(),
+            OptionsFactory.Create(new DeploymentOptions { Mode = DeploymentMode.Edge }),
+            OptionsFactory.Create(new OutboxOptions()),
+            new EdgeProxyStatusProbe(
+                new StubHttpClientFactory(new FakeHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.OK))),
+                new FakeOptionsMonitor<LineOptions>(new LineOptions()),
+                TimeProvider.System,
+                NullLogger<EdgeProxyStatusProbe>.Instance),
+            new SideEntryBacklogMonitor(TimeProvider.System, NullLogger<SideEntryBacklogMonitor>.Instance),
+            NullLogger<EdgeController>.Instance);
+
+        var web = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var harness = CreateHarness(
+            request =>
+            {
+                var body = request.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                if (request.RequestUri!.AbsolutePath.EndsWith("/poll"))
+                {
+                    var result = controller.Poll(JsonSerializer.Deserialize<EdgePollRequest>(body, web))
+                        .GetAwaiter().GetResult();
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = JsonContent.Create((EdgePollResponse)((OkObjectResult)result.Result!).Value!),
+                    };
+                }
+
+                controller.AckOutbox(JsonSerializer.Deserialize<EdgeOutboxAckRequest>(body, web)!, CancellationToken.None)
+                    .GetAwaiter().GetResult();
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            },
+            sinkFactory: () =>
+            {
+                var context = new MessageDbContext(dbOptions);
+                return new DirectIngestSink(
+                    context,
+                    new MessageChangeApplier(context, TimeProvider.System, NullLogger<MessageChangeApplier>.Instance),
+                    NullLogger<DirectIngestSink>.Instance);
+            });
+
+        await harness.Service.PollOnceAsync(CancellationToken.None);
+
+        var message = await db.GroupMessages.AsNoTracking().SingleAsync();
+        Assert.NotNull(message.UnsentAt);
+        Assert.NotNull(message.EditedAt);
+        Assert.Equal("edited", message.Text);
+        Assert.Equal(0, await db.PendingMessageChanges.CountAsync());
+        Assert.Equal(0, await outbox.Entries.CountAsync());
+        Assert.Equal(0, await outbox.SideEntries.CountAsync());
+    }
+
+    [Fact]
+    public async Task PollOnceAsync_SideEventThrows_MessagesStillAcked_AndNextRoundGetsNewMessage()
+    {
+        var sink = new FakeIngestSink { SideEventResponder = _ => throw new InvalidOperationException("boom") };
+        var next = SampleEnvelope;
+        var harness = CreateHarness(
+            RespondWith(
+                () => [new EdgeOutboxItem(next.WebhookEventId, JsonSerializer.Serialize(next))],
+                SideItem(Unsend("side-1"))),
+            sink: sink);
+
+        await harness.Service.PollOnceAsync(CancellationToken.None);
+        next = SampleEnvelope with { WebhookEventId = "evt-2", LineMessageId = "msg-2" };
+        await harness.Service.PollOnceAsync(CancellationToken.None);
+
+        Assert.Equal(["evt-1", "evt-2"], sink.Submitted.Select(e => e.WebhookEventId));
+        Assert.Equal(["evt-1"], AckedIds(harness, 1));
+        Assert.Equal(["evt-2"], AckedIds(harness, 3));
+        Assert.Equal(TimeSpan.FromSeconds(1), harness.Service.CurrentDelay());
+        Assert.Equal(2, harness.HeartbeatStore.Upserted.Count);
+        // 兩輪都失敗，但 10 分鐘內只記一次
+        Assert.Single(harness.Logger.Records, r => r.Level == LogLevel.Warning);
+
+        harness.Time.Now = harness.Time.Now.AddMinutes(10);
+        await harness.Service.PollOnceAsync(CancellationToken.None);
+        Assert.Equal(2, harness.Logger.Records.Count(r => r.Level == LogLevel.Warning));
+    }
+
+    [Fact]
+    public async Task PollOnceAsync_FirstSideEventFails_SecondStillAppliedAndAcked()
+    {
+        var sink = new FakeIngestSink
+        {
+            SideEventResponder = e => e.WebhookEventId == "side-1"
+                ? throw new InvalidOperationException("boom")
+                : SideEventOutcome.Applied,
+        };
+        var harness = CreateHarness(
+            RespondWith(
+                () => [],
+                new EdgeOutboxItem("side-bad", "{ not json"),
+                SideItem(Unsend("side-1")),
+                SideItem(Unsend("side-2"))),
+            sink: sink);
+
+        await harness.Service.PollOnceAsync(CancellationToken.None);
+
+        Assert.Equal(["side-1", "side-2"], sink.SubmittedSideEvents.Select(e => e.WebhookEventId));
+        Assert.Equal(["side-2"], AckedIds(harness, 1));
+        Assert.Equal(TimeSpan.FromSeconds(1), harness.Service.CurrentDelay());
+    }
+
+    [Theory]
+    [InlineData(SideEventOutcome.Applied, true)]
+    [InlineData(SideEventOutcome.Rejected, true)]
+    [InlineData(SideEventOutcome.Unsupported, false)]
+    public async Task PollOnceAsync_SideEventOutcome_DecidesAck(SideEventOutcome outcome, bool acked)
+    {
+        var sink = new FakeIngestSink { SideEventResponder = _ => outcome };
+        var harness = CreateHarness(RespondWith(() => [], SideItem(Unsend("side-1"))), sink: sink);
+
+        await harness.Service.PollOnceAsync(CancellationToken.None);
+
+        Assert.Equal(acked, harness.Requests.Count == 2);
+        if (acked)
+        {
+            Assert.Equal(["side-1"], AckedIds(harness, 1));
+        }
+    }
+
+    [Fact]
+    public async Task PollOnceAsync_InvalidSideEvent_IsAckedWithoutApplying()
+    {
+        var harness = CreateHarness(RespondWith(() => [], SideItem(Unsend("side-1", lineMessageId: ""))));
+
+        await harness.Service.PollOnceAsync(CancellationToken.None);
+
+        Assert.Empty(harness.Sink.SubmittedSideEvents);
+        Assert.Equal(["side-1"], AckedIds(harness, 1));
+    }
+
+    [Fact]
+    public async Task PollOnceAsync_LegacyEdgeResponseWithoutSideEvents_ProcessesNormally()
+    {
+        var payload = JsonSerializer.Serialize(JsonSerializer.Serialize(SampleEnvelope));
+        var legacyJson = $$"""
+            {"role":"Edge","machineName":"EDGE01","outboxPending":1,"outboxOldestAgeSeconds":2.5,
+             "messages":[{"webhookEventId":"evt-1","payloadJson":{{payload}}}],
+             "acceptedContentWork":[],"readyContentIds":[],"failedContentIds":[],"profileResults":[]}
+            """;
+        var harness = CreateHarness(request => request.RequestUri!.AbsolutePath.EndsWith("/poll")
+            ? new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(legacyJson, System.Text.Encoding.UTF8, "application/json"),
+            }
+            : new HttpResponseMessage(HttpStatusCode.NoContent));
+
+        await harness.Service.PollOnceAsync(CancellationToken.None);
+
+        Assert.Equal("evt-1", Assert.Single(harness.Sink.Submitted).WebhookEventId);
+        Assert.Equal(["evt-1"], AckedIds(harness, 1));
+        Assert.Empty(harness.Sink.SubmittedSideEvents);
+        Assert.Single(harness.HeartbeatStore.Upserted);
+        Assert.DoesNotContain(harness.Logger.Records, r => r.Level >= LogLevel.Warning);
     }
 }

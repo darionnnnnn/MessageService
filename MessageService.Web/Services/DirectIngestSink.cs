@@ -110,6 +110,11 @@ public class DirectIngestSink(
         return new IngestResult(groupMessage.Content?.Id);
     }
 
+    public async Task<SideEventOutcome> SubmitSideEventAsync(SideEvent sideEvent, CancellationToken cancellationToken) =>
+        await changeApplier.SubmitAsync(sideEvent, cancellationToken)
+            ? SideEventOutcome.Applied
+            : SideEventOutcome.Unsupported;
+
     /// <summary>收回或編輯可能比原訊息早到。套用失敗不可擋住一般訊息：暫存還在，
     /// 由每日清理補套用。</summary>
     private async Task ApplyPendingChangesAsync(IngestEnvelope envelope, CancellationToken cancellationToken)

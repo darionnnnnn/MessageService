@@ -1,6 +1,7 @@
 using MessageService.Outbox;
 using MessageService.Services;
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
 
 namespace MessageService.Tests.Outbox;
 
@@ -229,5 +230,83 @@ public class OutboxSchemaUpgraderTests : IDisposable
         var ex = Record.Exception(() => OutboxSchemaUpgrader.EnsureDeadLetterColumn(ConnectionString, DefaultTimeout));
 
         Assert.Null(ex);
+    }
+
+    /// <summary>欄位（名稱、型別、可否為空、主鍵）與索引（名稱、唯一、欄位），加上是否 AUTOINCREMENT。</summary>
+    private List<string> DescribeTable(string connectionString, string table)
+    {
+        using var connection = new SqliteConnection(connectionString);
+        connection.Open();
+        var lines = new List<string>();
+        foreach (var sql in new[]
+        {
+            $"SELECT 'column', name, type, \"notnull\", dflt_value, pk FROM pragma_table_info('{table}') ORDER BY cid",
+            $"SELECT 'index', l.name, l.\"unique\", i.name FROM pragma_index_list('{table}') l, pragma_index_info(l.name) i ORDER BY l.name, i.seqno",
+            $"SELECT 'autoincrement', instr(sql, 'AUTOINCREMENT') > 0 FROM sqlite_master WHERE type = 'table' AND name = '{table}'"
+        })
+        {
+            using var query = connection.CreateCommand();
+            query.CommandText = sql;
+            using var reader = query.ExecuteReader();
+            while (reader.Read())
+            {
+                var values = new object[reader.FieldCount];
+                reader.GetValues(values);
+                lines.Add(string.Join("|", values));
+            }
+        }
+        return lines;
+    }
+
+    private void EnsureCreated(string connectionString)
+    {
+        using var dbContext = new OutboxDbContext(
+            new DbContextOptionsBuilder<OutboxDbContext>().UseSqlite(connectionString).Options);
+        dbContext.Database.EnsureCreated();
+    }
+
+    [Fact]
+    public void EnsureSideEntriesTable_LegacyDatabase_MatchesEnsureCreatedSchema()
+    {
+        CreateLegacySchemaWithOneRow();
+        var freshPath = _dbPath + ".fresh";
+        try
+        {
+            EnsureCreated($"Data Source={freshPath}");
+
+            OutboxSchemaUpgrader.EnsureSideEntriesTable(ConnectionString, DefaultTimeout);
+            OutboxSchemaUpgrader.EnsureSideEntriesTable(ConnectionString, DefaultTimeout);
+
+            var expected = DescribeTable($"Data Source={freshPath}", "SideEntries");
+            Assert.Contains("column|Kind|TEXT|1||0", expected);
+            Assert.Equal(expected, DescribeTable(ConnectionString, "SideEntries"));
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            File.Delete(freshPath);
+        }
+    }
+
+    [Fact]
+    public void EnsureCreated_EntriesTableStructure_IsUnchanged()
+    {
+        EnsureCreated(ConnectionString);
+
+        Assert.Equal(
+            [
+                "column|Id|INTEGER|1||1",
+                "column|WebhookEventId|TEXT|1||0",
+                "column|PayloadJson|TEXT|1||0",
+                "column|CreatedAt|INTEGER|1||0",
+                "column|Attempts|INTEGER|1||0",
+                "column|NextAttemptAt|INTEGER|0||0",
+                "column|LastError|TEXT|0||0",
+                "column|DeadLetteredAt|INTEGER|0||0",
+                "index|IX_Entries_NextAttemptAt|0|NextAttemptAt",
+                "index|IX_Entries_WebhookEventId|1|WebhookEventId",
+                "autoincrement|1"
+            ],
+            DescribeTable(ConnectionString, "Entries"));
     }
 }

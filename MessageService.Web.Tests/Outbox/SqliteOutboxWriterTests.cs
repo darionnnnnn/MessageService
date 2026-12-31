@@ -21,6 +21,7 @@ public class SqliteOutboxWriterTests : IDisposable
         var services = new ServiceCollection();
         services.AddDbContext<OutboxDbContext>(o => o.UseSqlite(_connection));
         services.AddSingleton<IOutboxSignal>(_signal);
+        services.AddSingleton(TimeProvider.System);
         services.AddScoped<IOutboxWriter, SqliteOutboxWriter>();
         _provider = services.BuildServiceProvider();
 
@@ -119,6 +120,29 @@ public class SqliteOutboxWriterTests : IDisposable
             await writer.EnqueueAsync(envelope, CancellationToken.None);
         }
 
+        Assert.Equal(1, _signal.NotifyCount);
+    }
+
+    [Fact]
+    public async Task EnqueueSideEventAsync_RedeliveredEvent_KeepsOneRowAndNotifiesOnce()
+    {
+        var sideEvent = new SideEvent(SideEvent.EditKind, "evt-side", "G1", "m1",
+            DateTimeOffset.FromUnixTimeMilliseconds(1700000000000), "new text");
+
+        for (var i = 0; i < 2; i++)
+        {
+            using var scope = _provider.CreateScope();
+            await scope.ServiceProvider.GetRequiredService<IOutboxWriter>()
+                .EnqueueSideEventAsync(sideEvent, CancellationToken.None);
+        }
+
+        using var readScope = _provider.CreateScope();
+        var dbContext = readScope.ServiceProvider.GetRequiredService<OutboxDbContext>();
+        var entry = Assert.Single(dbContext.SideEntries);
+        Assert.Equal("evt-side", entry.WebhookEventId);
+        Assert.Equal(SideEvent.EditKind, entry.Kind);
+        Assert.Equal(sideEvent, JsonSerializer.Deserialize<SideEvent>(entry.PayloadJson));
+        Assert.Empty(dbContext.Entries);
         Assert.Equal(1, _signal.NotifyCount);
     }
 }

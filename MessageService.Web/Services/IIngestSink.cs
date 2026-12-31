@@ -5,6 +5,15 @@ namespace MessageService.Services;
 /// ContentDownloadService 沒有資料庫可查，只能靠這裡把 Id 帶回來才知道要下載哪一筆。</summary>
 public record IngestResult(long? ContentId);
 
+/// <summary>收回或編輯送出的結果。Unsupported＝對端版本還不認得，保留稍後再送；
+/// Rejected＝內容有問題，重送不會變好。</summary>
+public enum SideEventOutcome
+{
+    Applied,
+    Unsupported,
+    Rejected,
+}
+
 /// <summary>把一筆 <see cref="IngestEnvelope"/> 落地的方式——直連資料庫（Full／Db 模式）或推去
 /// 遠端 ingest API（Line 模式）。這是本次解耦架構唯一有兩套實作的介面：
 /// webhook 收進來後的路徑永遠只有「寫 outbox」一種，差異全部收斂在這裡，
@@ -20,6 +29,9 @@ public interface IIngestSink
     /// <summary>成功（含判定為重複而略過）就正常回傳，讓呼叫端可以安心把 outbox 項目刪掉；
     /// 暫時性失敗（連不上資料庫／API）要向外拋例外，讓 outbox 保留該項目並按退避排程重試。</summary>
     Task<IngestResult> SubmitAsync(IngestEnvelope envelope, CancellationToken cancellationToken);
+
+    /// <summary>送出一筆收回或編輯；暫時性失敗往外拋。</summary>
+    Task<SideEventOutcome> SubmitSideEventAsync(SideEvent sideEvent, CancellationToken cancellationToken);
 
     /// <summary>批次落地多筆事件，取代逐筆各自一次 RTT（見問題9：拆機模式下 outbox 排空是
     /// 逐筆 HTTP round-trip，量大時吞吐只有 20~30 筆/秒）。預設實作逐筆呼叫 SubmitAsync——

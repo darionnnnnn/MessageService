@@ -12,4 +12,12 @@ public class FakeOutboxWriter : IOutboxWriter
         Enqueued.Add(envelope);
         return Task.CompletedTask;
     }
+
+    public List<SideEvent> SideEvents { get; } = [];
+
+    public Task EnqueueSideEventAsync(SideEvent sideEvent, CancellationToken cancellationToken)
+    {
+        SideEvents.Add(sideEvent);
+        return Task.CompletedTask;
+    }
 }

@@ -109,6 +109,9 @@ public class ResidualOutboxStartupTests : IDisposable
         await WaitUntilAsync(async () => !await outbox.Entries.AnyAsync());
         Assert.Empty(await outbox.Entries.AsNoTracking().ToListAsync());
 
+        // 舊佇列檔沒有 SideEntries，要靠啟動升級步驟補建（EnsureCreated 不會動既有檔案）
+        Assert.Empty(await outbox.SideEntries.AsNoTracking().ToListAsync());
+
         Assert.Single(Warnings, m => m.Contains("殘留") && m.Contains("1 筆"));
     }
 

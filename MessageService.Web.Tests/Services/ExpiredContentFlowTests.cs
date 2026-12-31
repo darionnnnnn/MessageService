@@ -85,7 +85,9 @@ public class ExpiredContentFlowTests : IDisposable
                 new FakeHttpClientFactory(new FakeHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.OK))),
                 new FakeOptionsMonitor<LineOptions>(new LineOptions()),
                 TimeProvider.System,
-                NullLogger<EdgeProxyStatusProbe>.Instance));
+                NullLogger<EdgeProxyStatusProbe>.Instance),
+            new SideEntryBacklogMonitor(TimeProvider.System, NullLogger<SideEntryBacklogMonitor>.Instance),
+            NullLogger<EdgeController>.Instance);
 
         // Core 端：EdgePullService 打到上面的 Edge，資料庫用 Core 自己的
         var coreServices = new ServiceCollection();

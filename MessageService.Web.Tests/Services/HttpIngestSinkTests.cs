@@ -280,4 +280,50 @@ public class HttpIngestSinkTests
         Assert.False(results.Single(r => r.WebhookEventId == "evt-good").PermanentlyRejected);
         Assert.True(results.Single(r => r.WebhookEventId == "evt-bad").PermanentlyRejected);
     }
+
+    private static SideEvent SampleSideEvent() => new(
+        SideEvent.UnsendKind, "evt-side", "G1", "m1", DateTimeOffset.UtcNow, null);
+
+    [Theory]
+    [InlineData(HttpStatusCode.OK, "applied", SideEventOutcome.Applied)]
+    [InlineData(HttpStatusCode.OK, "unsupported", SideEventOutcome.Unsupported)]
+    [InlineData(HttpStatusCode.NotFound, null, SideEventOutcome.Unsupported)]
+    [InlineData(HttpStatusCode.MethodNotAllowed, null, SideEventOutcome.Unsupported)]
+    [InlineData(HttpStatusCode.BadRequest, null, SideEventOutcome.Rejected)]
+    public async Task SubmitSideEventAsync_MapsResponse(HttpStatusCode status, string? result, SideEventOutcome expected)
+    {
+        var (sink, handler) = CreateSink(_ => new HttpResponseMessage(status)
+        {
+            Content = result is null ? null : JsonContent.Create(new SideEventResponse(result))
+        });
+
+        Assert.Equal(expected, await sink.SubmitSideEventAsync(SampleSideEvent(), CancellationToken.None));
+
+        Assert.Equal(HttpMethod.Post, handler.LastRequest!.Method);
+        Assert.Equal("/api/ingest/side-events", handler.LastRequest.RequestUri!.AbsolutePath);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.Accepted)]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    public async Task SubmitSideEventAsync_OtherStatus_Throws(HttpStatusCode status)
+    {
+        var (sink, _) = CreateSink(_ => new HttpResponseMessage(status));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => sink.SubmitSideEventAsync(SampleSideEvent(), CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SubmitSideEventAsync_ConnectionFailureOrTimeout_Throws(bool timeout)
+    {
+        var (sink, _) = CreateSink(_ => throw (timeout ? new TaskCanceledException() : new HttpRequestException("down")));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => sink.SubmitSideEventAsync(SampleSideEvent(), CancellationToken.None));
+    }
 }

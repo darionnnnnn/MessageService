@@ -18,4 +18,13 @@ public class WebhookEvent
 
     [JsonPropertyName("message")]
     public LineMessage? Message { get; set; }
+
+    [JsonPropertyName("unsend")]
+    public UnsendDetail? Unsend { get; set; }
+}
+
+public class UnsendDetail
+{
+    [JsonPropertyName("messageId")]
+    public string? MessageId { get; set; }
 }
