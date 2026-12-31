@@ -747,6 +747,54 @@ public class EdgePullServiceTests
         Assert.Single(workSource.Completed);
     }
 
+    [Theory]
+    [InlineData("/content/9")]
+    [InlineData("/content/9/ack")]
+    public async Task ProcessContentQueueOnceAsync_HttpClientTimeout_DoesNotEscape(string timedOutPath)
+    {
+        // HttpClient 逾時丟的 TaskCanceledException 是 OperationCanceledException 的子類別。穿出這裡的話
+        // 取回迴圈就此結束，之後的媒體都不再取回，而且沒有任何記錄
+        var timeout = true;
+        var workSource = new FakeContentWorkSource();
+        var harness = CreateHarness(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (timeout && path.EndsWith(timedOutPath))
+            {
+                throw new TaskCanceledException("timeout", new TimeoutException());
+            }
+            return path.EndsWith("/poll") ? PollResponse(readyContentIds: [9L])
+                : path.EndsWith("/content/9") ? ContentResponse([1, 2, 3])
+                : new HttpResponseMessage(HttpStatusCode.NoContent);
+        }, workSource: workSource);
+
+        await harness.Service.PollOnceAsync(CancellationToken.None);
+        Assert.True(await harness.Service.ProcessContentQueueOnceAsync(CancellationToken.None));
+
+        timeout = false;
+        await harness.Service.PollOnceAsync(CancellationToken.None);
+        Assert.True(await harness.Service.ProcessContentQueueOnceAsync(CancellationToken.None));
+        Assert.EndsWith("/content/9/ack", harness.Requests[^1].RequestUri!.AbsolutePath);
+    }
+
+    [Fact]
+    public async Task PollOnceAsync_HttpClientTimeout_RestoresDispatchForNextRound()
+    {
+        var timeout = true;
+        var workSource = new FakeContentWorkSource { PendingIds = [7L] };
+        workSource.Items[7L] = new ContentWorkItem(7L, "msg-7", "image");
+        var harness = CreateHarness(
+            _ => timeout ? throw new TaskCanceledException("timeout", new TimeoutException()) : PollResponse(),
+            workSource: workSource);
+
+        Assert.True(await harness.Service.PollOnceAsync(CancellationToken.None));
+
+        // 第一輪逾時沒送到：第二輪不必等全表重掃就要再派一次
+        timeout = false;
+        await harness.Service.PollOnceAsync(CancellationToken.None);
+        Assert.Contains("\"contentId\":7", harness.RequestBodies[^1], StringComparison.OrdinalIgnoreCase);
+    }
+
     [Fact]
     public async Task PollOnceAsync_ContentStillInFlight_IsNotQueuedAgain()
     {

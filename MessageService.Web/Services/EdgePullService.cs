@@ -167,7 +167,11 @@ public class EdgePullService(
             var ownerId = scope.ServiceProvider.GetRequiredService<ProcessOwnerId>().Value;
             await FetchAndLandContentAsync(workSource, contentId, ownerId, cancellationToken);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
         {
             // 取回失敗（斷線、截斷、長度不符）不 ack：Edge 保留著暫存，下一輪 poll
             // 會再把它列進 ReadyContentIds，那時重新入列重取。持續失敗每秒都會再試，告警要節流
@@ -260,7 +264,11 @@ public class EdgePullService(
             pollResponse.EnsureSuccessStatusCode();
             response = await pollResponse.Content.ReadFromJsonAsync<EdgePollResponse>(cancellationToken);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
         {
             // 這兩批派工在組請求時就從累積集合裡取走了，沒送出去就得放回去——
             // profile 不放回要等下一則新訊息才會再被觸發；媒體不放回要等下一次全表掃描
@@ -293,7 +301,11 @@ public class EdgePullService(
                     "api/edge/outbox/ack", new EdgeOutboxAckRequest(acknowledged), cancellationToken);
                 ackResponse.EnsureSuccessStatusCode();
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
             {
                 // ack 沒送到不會掉資料：這批下次 poll 會再回來，落地端靠 WebhookEventId
                 // 唯一索引去重。這裡照樣算一次失敗，讓退避生效
@@ -563,7 +575,11 @@ public class EdgePullService(
                     await profileStore.UpsertMemberAsync(result.GroupId, userId, member, cancellationToken);
                 }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
             {
                 logger.LogWarning(ex,
                     "落地 Edge 回報的名稱／頭貼失敗（群組 {GroupId}、成員 {UserId}），等 TTL 再次過期時重新刷新。",

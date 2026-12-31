@@ -21,7 +21,7 @@
 | 保留期清除 | ✓ | ✗ | ✓ | ✗（即使直連資料庫也不跑，避免三台拓撲下跟 Core 搶著清同一張表） | ✗ |
 | 貼圖內容回填 | ✓ | ✗ | ✓ | ✗（同上：維護類背景工作只由一台負責。兩台同跑會撞唯一鍵，程式會逐筆補完該批未撞的部分，但那是白工） | ✗ |
 | `Line:OutboundHere` 預設 | `true` | `true` | `false` | `false` | `false`（不對外呼叫 LINE API） |
-| 落地方式 | outbox → `DirectIngestSink` | outbox → `HttpIngestSink` → 對方的 `/api/ingest/events(-batch)` | `IngestController` → `DirectIngestSink` | 不適用 | 不落地，只轉發 |
+| 落地方式 | outbox → `DirectIngestSink` | outbox → `HttpIngestSink` → 對方的 `/api/ingest/events(-batch)`，收回與編輯走 `/api/ingest/side-events` | `IngestController` → `DirectIngestSink` | 不適用 | 不落地，只轉發 |
 
 ### 前端與後端的分層
 
@@ -193,7 +193,7 @@ Edge 打 Core 的 `GET /api/ingest/profiles/stale`。**拉取方向（`Ingest:Ch
 
 ## 通道方向：Edge↔Core 只需要開通單向防火牆
 
-Edge 與 Core 之間的四條資料流（訊息、心跳、媒體、名稱／頭貼）可以整組走任一方向，
+Edge 與 Core 之間的資料流（訊息、收回與編輯、心跳、媒體、名稱／頭貼）可以整組走任一方向，
 由 Edge 端的 `Ingest:Channel` 與 Core 端的 `Ingest:EdgeBaseUrl` 決定。
 
 | `Ingest:Channel`（Edge） | 行為 |
@@ -215,8 +215,9 @@ Core 端的輪詢器只在有資料庫存取權且設定了 `Ingest:EdgeBaseUrl`
 
 ```
 Core ──每 1 秒──▶ POST /api/edge/poll ──▶ Edge
-        request：待下載的媒體工作、待刷新的名稱／頭貼（含 Core 算好的 staleness）
-        response：心跳、待送訊息批次、已收下的派工、已下載完成的內容 Id、
+        request：待下載的媒體工作、待刷新的名稱／頭貼（含 Core 算好的 staleness）、
+                 套用得了的變更種類（沒帶時 Edge 不給收回與編輯，留著等 Core 升級）
+        response：心跳、待送訊息批次、待送的收回與編輯、已收下的派工、已下載完成的內容 Id、
                   下載失敗的 Id、名稱／頭貼結果（單輪有位元組預算）
 
 Core ──▶ POST /api/edge/outbox/ack        落地成功後才送，Edge 收到才刪 outbox

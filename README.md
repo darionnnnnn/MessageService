@@ -21,6 +21,7 @@ MessageService.sln
 **其他文件**：[docs/DEPLOYMENT-GUIDE.md](docs/DEPLOYMENT-GUIDE.md)（從零上線的部署操作手冊：IIS、SQL Server／SQLite、LINE 設定，第一次接觸本專案的人從這份開始）、
 [docs/LINE-BOT-SETUP.md](docs/LINE-BOT-SETUP.md)（建立 Bot 與串接的逐步操作、疑難排解）、
 [docs/DEPLOYMENT-MODES.md](docs/DEPLOYMENT-MODES.md)（五種部署角色：架構與能力矩陣）、
+[docs/SETTINGS.md](docs/SETTINGS.md)（全部設定的用途、預設值與生效時機）、
 [docs/ENCRYPTION.md](docs/ENCRYPTION.md)（應用層欄位加密：範圍、金鑰設定、搜尋限制）。
 檢視端歷次改版的設計決策理由與放棄的替代方案是修改歷程，見
 [docs/history/WEB-UI-DESIGN-NOTES.md](docs/history/WEB-UI-DESIGN-NOTES.md)。
@@ -396,6 +397,10 @@ mutex，避免兩邊同時建 `__EFMigrationsHistory` 互相打架。**這把鎖
 - **檢視端 DbContext 不設全域 NoTracking**：設定需要寫入，只在真正唯讀的查詢路徑個別加 `.AsNoTracking()`（見上方「資料庫存取」）
 - **`ViewerSettings.Id` 是固定值而非資料庫產生**（`ValueGeneratedNever`）：這是單列設定，Id 恆為 1。留成 SQL Server identity 的話，程式碼補建這列時帶著 Id=1 會撞上 `IDENTITY_INSERT` 關閉而失敗
 - **往前翻頁一定要能前進**：純粹「以游標時間往前 N 天」開窗，遇到比視窗還長的沉寂期會永遠回空、游標不動，按鈕看起來可按卻沒反應。API 因此會在視窗落空時把視窗錨定到下一則更早訊息
+- **收回與編輯走自己的佇列表與端點**：`unsend` 與文字的 `messageEdited` 事件寫進 outbox.db 的 `SideEntries`，經
+  `POST /api/ingest/side-events` 或 Core 輪詢送達，與一般訊息互不影響；對端版本不支援時留在佇列，升級後自動送出。
+  收回只標記 `GroupMessages.UnsentAt`、保留原內容；編輯覆蓋文字並標記 `EditedAt`。比原訊息先到的暫存在
+  `PendingMessageChanges`，原訊息落地時套用，30 天後清除
 - **outbox 暫時性失敗永遠重試，不設死信門檻**：webhook 落地失敗如果重試幾次就放棄，等於默默掉訊息且不易察覺；改成指數退避（`BaseRetryDelaySeconds`×2^(N-1)，封頂 `MaxRetryDelaySeconds`）無限重試，只有 `PermanentIngestException`（payload 本身格式不合、重試也不會成功的情況）才第一次遇到就死信。`OutboxForwarderService` 每小時記一次目前死信筆數，供人工排查
 - **加密的 EF 模型快取鍵含 `EncryptionEnabled`**：EF Core 預設的 `IModelCacheKeyFactory` 只用 DbContext 的 CLR 型別當快取鍵，不看建構子帶進來的 `FieldCipher` 狀態，會讓同一支程式裡第一個建立的 `MessageDbContext` 實例決定「加密轉換器要不要套用」給後續所有實例。`MessageDbContext` 自訂了 `IModelCacheKeyFactory`，把 `EncryptionEnabled` 一併納入快取鍵
 - **PII 正規表示式用環視斷言取代 `\b`**：四組個資 regex 用 `(?<!\d)`/`(?<![A-Za-z0-9])`/`(?!\d)`，不用 `\b`——.NET regex 的 `\b` 以 `\w` 邊界判斷，中日韓文字本身算 `\w`，會導致「身分證字號A123456789」這種中文緊貼英數字元的情況比對失敗
