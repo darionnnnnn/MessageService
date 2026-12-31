@@ -22,9 +22,10 @@ public class GroupsController(
     // 不必真的數完一個很久沒看的群組累積的成千上萬則
     private const int UnreadCap = 100;
 
-    private record LastMessagePreview(long Id, string MessageType, string? Text, DateTimeOffset EventTimestamp, string? UserId);
+    private record LastMessagePreview(
+        long Id, string MessageType, string? Text, DateTimeOffset EventTimestamp, string? UserId, bool IsUnsent);
 
-    private record CandidateMessage(long Id, string? UserId, string MessageType, string? Text);
+    private record CandidateMessage(long Id, string? UserId, string MessageType, string? Text, bool IsUnsent);
 
     private static IEnumerable<CandidateMessage> FilterVisible(
         IEnumerable<CandidateMessage> candidates, IMaskingRuleSet maskingRules, string groupId) =>
@@ -93,7 +94,8 @@ public class GroupsController(
             memberCount,
             group.LastMessageId ?? 0,
             0,
-            IsProfileResolved(group.GroupName, group.PictureUrl, group.HasPicture, group.PictureFetchedUrl)));
+            IsProfileResolved(group.GroupName, group.PictureUrl, group.HasPicture, group.PictureFetchedUrl),
+            false));
     }
 
     /// <summary>刪除指定群組的全部歷史訊息，保留群組本體與快取。</summary>
@@ -253,7 +255,7 @@ public class GroupsController(
                 var candidates = await unreadQuery
                     .OrderBy(m => m.Id)
                     .Take(UnreadCap)
-                    .Select(m => new CandidateMessage(m.Id, m.UserId, m.MessageType, m.Text))
+                    .Select(m => new CandidateMessage(m.Id, m.UserId, m.MessageType, m.Text, m.UnsentAt != null))
                     .ToListAsync(cancellationToken);
 
                 unreadByGroup[g.GroupId] = FilterVisible(candidates, maskingRules, g.GroupId).Count();
@@ -266,10 +268,10 @@ public class GroupsController(
         var latestIds = groups.Select(g => g.LastMessageId).ToList();
         var lastMessageRows = await dbContext.GroupMessages
             .Where(m => latestIds.Contains(m.Id))
-            .Select(m => new { m.GroupId, m.Id, m.MessageType, m.Text, m.EventTimestamp, m.UserId })
+            .Select(m => new { m.GroupId, m.Id, m.MessageType, m.Text, m.EventTimestamp, m.UserId, IsUnsent = m.UnsentAt != null })
             .ToListAsync(cancellationToken);
         var lastMessages = lastMessageRows.ToDictionary(
-            m => m.GroupId, m => new LastMessagePreview(m.Id, m.MessageType, m.Text, m.EventTimestamp, m.UserId));
+            m => m.GroupId, m => new LastMessagePreview(m.Id, m.MessageType, m.Text, m.EventTimestamp, m.UserId, m.IsUnsent));
 
         var groupIds = groups.Select(g => g.GroupId).ToList();
         var memberCounts = await dbContext.GroupMembers
@@ -295,13 +297,16 @@ public class GroupsController(
             }
 
             string? preview;
+            // 跟著預覽走：退回前一則時用那一則的狀態，沒有預覽時是 false
+            var previewIsUnsent = lastMessage.IsUnsent;
             if (!maskingRules.HasHideRules(g.GroupId))
             {
                 preview = MessagePreviewFormatter.Format(lastMessage.MessageType, lastMessage.Text, maskingRules, g.GroupId);
             }
             else
             {
-                var lastCandidate = new CandidateMessage(lastMessage.Id, lastMessage.UserId, lastMessage.MessageType, lastMessage.Text);
+                var lastCandidate = new CandidateMessage(
+                    lastMessage.Id, lastMessage.UserId, lastMessage.MessageType, lastMessage.Text, lastMessage.IsUnsent);
                 var isVisible = FilterVisible([lastCandidate], maskingRules, g.GroupId).Any();
                 if (isVisible)
                 {
@@ -318,13 +323,14 @@ public class GroupsController(
                     var fallbackCandidates = await fallbackQuery
                         .OrderByDescending(m => m.Id)
                         .Take(20)
-                        .Select(m => new CandidateMessage(m.Id, m.UserId, m.MessageType, m.Text))
+                        .Select(m => new CandidateMessage(m.Id, m.UserId, m.MessageType, m.Text, m.UnsentAt != null))
                         .ToListAsync(cancellationToken);
 
                     var firstVisible = FilterVisible(fallbackCandidates, maskingRules, g.GroupId).FirstOrDefault();
                     preview = firstVisible is not null
                         ? MessagePreviewFormatter.Format(firstVisible.MessageType, firstVisible.Text, maskingRules, g.GroupId)
                         : string.Empty;
+                    previewIsUnsent = firstVisible?.IsUnsent == true;
                 }
             }
 
@@ -341,7 +347,8 @@ public class GroupsController(
                 memberCount,
                 lastMessage.Id,
                 unreadByGroup.GetValueOrDefault(g.GroupId, 0),
-                IsProfileResolved(g.GroupName, g.PictureUrl, g.HasPicture, g.PictureFetchedUrl)));
+                IsProfileResolved(g.GroupName, g.PictureUrl, g.HasPicture, g.PictureFetchedUrl),
+                previewIsUnsent));
         }
 
         return Ok(result.OrderByDescending(g => g.LastMessageAt).ToList());
@@ -354,11 +361,13 @@ public class GroupsController(
         var actualRow = await dbContext.GroupMessages
             .Where(m => m.GroupId == groupId)
             .OrderByDescending(m => m.Id)
-            .Select(m => new { m.Id, m.MessageType, m.Text, m.EventTimestamp, m.UserId })
+            .Select(m => new { m.Id, m.MessageType, m.Text, m.EventTimestamp, m.UserId, IsUnsent = m.UnsentAt != null })
             .FirstOrDefaultAsync(cancellationToken);
         var actual = actualRow is null
             ? null
-            : new LastMessagePreview(actualRow.Id, actualRow.MessageType, actualRow.Text, actualRow.EventTimestamp, actualRow.UserId);
+            : new LastMessagePreview(
+                actualRow.Id, actualRow.MessageType, actualRow.Text, actualRow.EventTimestamp, actualRow.UserId,
+                actualRow.IsUnsent);
 
         var group = await dbContext.Groups.FindAsync([groupId], cancellationToken);
         if (actual is null)

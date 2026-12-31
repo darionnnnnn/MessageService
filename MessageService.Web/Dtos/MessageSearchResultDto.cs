@@ -6,4 +6,5 @@ public record MessageSearchResultDto(
     string GroupDisplayName,
     string DisplayName,
     string Snippet,
-    DateTimeOffset EventTimestamp);
+    DateTimeOffset EventTimestamp,
+    bool IsUnsent);

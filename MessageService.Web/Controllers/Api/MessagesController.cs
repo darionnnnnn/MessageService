@@ -27,6 +27,9 @@ public class MessagesController(
     /// DOM 會累積上萬個節點，捲動開始掉幀。截斷時哪一端被丟棄依查詢方向而定，見 GetMessages。</summary>
     public const int MessageWindowLimit = 500;
 
+    /// <summary>單次 messages/changes 回應的變更筆數上限。</summary>
+    public const int ChangeBatchLimit = 200;
+
     [HttpGet("api/groups/{groupId}/messages")]
     public async Task<ActionResult<MessagesPageDto>> GetMessages(
         string groupId,
@@ -47,6 +50,11 @@ public class MessagesController(
         List<MessageRow> unfilteredRows = [];
         List<MessageRow> visibleRows = [];
         bool truncated = false;
+
+        // 一定要在查訊息之前讀：之後才讀的話，兩次查詢之間套用的變更會落在游標之前而漏掉
+        long? changeCursor = aroundId is not null || (beforeId is null && afterId is null)
+            ? await GetLatestChangeSeqAsync(groupId, cancellationToken)
+            : null;
 
         if (aroundId is { } around)
         {
@@ -184,58 +192,7 @@ public class MessagesController(
             }
         }
 
-        var userIds = visibleRows.Select(r => r.UserId).Where(id => id is not null).Cast<string>().Distinct().ToList();
-        var members = await dbContext.GroupMembers
-            .AsNoTracking()
-            .Where(m => m.GroupId == groupId && userIds.Contains(m.UserId))
-            .Select(m => new { m.UserId, m.DisplayName, m.PictureUrl, HasPicture = m.Picture != null })
-            .ToDictionaryAsync(m => m.UserId, cancellationToken);
-
-        // 只有 Anonymous 模式才需要查/指派永久代號；其他模式完全不打這張表
-        IReadOnlyDictionary<string, AnonymousIdentityInfo> anonymousIdentities =
-            new Dictionary<string, AnonymousIdentityInfo>();
-        if (maskingRules.RequiresAnonymousIdentity)
-        {
-            anonymousIdentities = await anonymousIdentityService.GetOrAssignAsync(groupId, userIds, cancellationToken);
-        }
-
-        var messages = visibleRows.Select(r =>
-        {
-            var text = r.Text is null ? null : maskingRules.MaskText(groupId, r.Text);
-            var content = r.Content is null
-                ? null
-                : new MessageContentDto(r.Content.Id, r.Content.FileName, r.Content.ContentType, r.Content.DownloadStatus.ToString());
-
-            if (r.UserId is null)
-            {
-                return new MessageDto(r.Id, r.MessageType, text, null, "(未知)", r.EventTimestamp, content, null, null, r.StickerId, false);
-            }
-
-            members.TryGetValue(r.UserId, out var member);
-            anonymousIdentities.TryGetValue(r.UserId, out var identity);
-
-            var profile = MemberProfileResolver.Resolve(
-                groupId,
-                r.UserId,
-                member?.DisplayName,
-                member?.PictureUrl,
-                member?.HasPicture == true,
-                maskingRules,
-                identity);
-
-            return new MessageDto(
-                r.Id,
-                r.MessageType,
-                text,
-                r.UserId,
-                profile.DisplayName,
-                r.EventTimestamp,
-                content,
-                profile.PictureUrl,
-                profile.AvatarIcon,
-                r.StickerId,
-                profile.ProfileResolved);
-        }).ToList();
+        var messages = await BuildMessageDtosAsync(groupId, visibleRows, maskingRules, cancellationToken);
 
         // 游標契約：OldestId 與 LatestId 一律是未過濾集合的最小／最大 Id
         var oldestId = unfilteredRows.Count > 0 ? unfilteredRows[0].Id : (long?)null;
@@ -273,20 +230,126 @@ public class MessagesController(
 
         var hasMore = afterId is null && await olderHistoryQuery.AnyAsync(cancellationToken);
 
-        return Ok(new MessagesPageDto(messages, hasMore, latestId, truncated, oldestId));
+        return Ok(new MessagesPageDto(messages, hasMore, latestId, truncated, oldestId, changeCursor));
+    }
+
+    [HttpGet("api/groups/{groupId}/messages/changes")]
+    public async Task<ActionResult<MessageChangesDto>> GetChanges(
+        string groupId,
+        [FromQuery] long since = 0,
+        CancellationToken cancellationToken = default)
+    {
+        since = Math.Max(since, 0);
+
+        // 先讀最大值再查列：沒查到列時回這個值，期間才套用的變更流水號更大，下一輪仍拿得到。
+        // 群組訊息被清空後流水號重新起算，所以游標必須能變小
+        var latest = await GetLatestChangeSeqAsync(groupId, cancellationToken);
+
+        // 用「大於等於」：流水號相同的列可能分屬兩批，重送最後一筆沒有副作用
+        var rows = await dbContext.GroupMessages
+            .AsNoTracking()
+            .Where(m => m.GroupId == groupId && m.ChangeSeq >= since)
+            .OrderBy(m => m.ChangeSeq)
+            .ThenBy(m => m.Id)
+            .Take(ChangeBatchLimit)
+            .Select(MessageRow.Projection)
+            .ToListAsync(cancellationToken);
+
+        var maskingRules = await maskingService.LoadRulesAsync(cancellationToken);
+        var isHidden = rows.ToLookup(r =>
+            maskingRules.ShouldHideUser(groupId, r.UserId) || maskingRules.ShouldHideText(groupId, r.Text));
+        var messages = await BuildMessageDtosAsync(groupId, isHidden[false].ToList(), maskingRules, cancellationToken);
+
+        return Ok(new MessageChangesDto(
+            messages,
+            isHidden[true].Select(r => r.Id).ToList(),
+            rows.Count > 0 ? rows[^1].ChangeSeq!.Value : latest));
+    }
+
+    private async Task<long> GetLatestChangeSeqAsync(string groupId, CancellationToken cancellationToken) =>
+        await dbContext.GroupMessages
+            .Where(m => m.GroupId == groupId)
+            .MaxAsync(m => m.ChangeSeq, cancellationToken) ?? 0;
+
+    /// <summary>訊息列組成回應內容（成員、匿名代號、遮蔽、頭貼）。清單與 changes 都走這裡，
+    /// 呼叫端要先濾掉被隱藏的列。</summary>
+    private async Task<List<MessageDto>> BuildMessageDtosAsync(
+        string groupId, List<MessageRow> rows, IMaskingRuleSet maskingRules, CancellationToken cancellationToken)
+    {
+        if (rows.Count == 0)
+        {
+            return [];
+        }
+
+        var userIds = rows.Select(r => r.UserId).Where(id => id is not null).Cast<string>().Distinct().ToList();
+        var members = await dbContext.GroupMembers
+            .AsNoTracking()
+            .Where(m => m.GroupId == groupId && userIds.Contains(m.UserId))
+            .Select(m => new { m.UserId, m.DisplayName, m.PictureUrl, HasPicture = m.Picture != null })
+            .ToDictionaryAsync(m => m.UserId, cancellationToken);
+
+        // 只有 Anonymous 模式才需要查/指派永久代號；其他模式完全不打這張表
+        IReadOnlyDictionary<string, AnonymousIdentityInfo> anonymousIdentities =
+            new Dictionary<string, AnonymousIdentityInfo>();
+        if (maskingRules.RequiresAnonymousIdentity)
+        {
+            anonymousIdentities = await anonymousIdentityService.GetOrAssignAsync(groupId, userIds, cancellationToken);
+        }
+
+        return rows.Select(r =>
+        {
+            var text = r.Text is null ? null : maskingRules.MaskText(groupId, r.Text);
+            var content = r.Content is null
+                ? null
+                : new MessageContentDto(r.Content.Id, r.Content.FileName, r.Content.ContentType, r.Content.DownloadStatus.ToString());
+
+            if (r.UserId is null)
+            {
+                return new MessageDto(r.Id, r.MessageType, text, null, "(未知)", r.EventTimestamp, content, null, null, r.StickerId, false, r.IsUnsent, r.IsEdited);
+            }
+
+            members.TryGetValue(r.UserId, out var member);
+            anonymousIdentities.TryGetValue(r.UserId, out var identity);
+
+            var profile = MemberProfileResolver.Resolve(
+                groupId,
+                r.UserId,
+                member?.DisplayName,
+                member?.PictureUrl,
+                member?.HasPicture == true,
+                maskingRules,
+                identity);
+
+            return new MessageDto(
+                r.Id,
+                r.MessageType,
+                text,
+                r.UserId,
+                profile.DisplayName,
+                r.EventTimestamp,
+                content,
+                profile.PictureUrl,
+                profile.AvatarIcon,
+                r.StickerId,
+                profile.ProfileResolved,
+                r.IsUnsent,
+                r.IsEdited);
+        }).ToList();
     }
 
     private record MessageContentRow(long Id, string? FileName, string? ContentType, DownloadStatus DownloadStatus);
 
     private record MessageRow(
         long Id, string MessageType, string? Text, string? UserId, string? StickerId,
-        DateTimeOffset EventTimestamp, MessageContentRow? Content)
+        DateTimeOffset EventTimestamp, MessageContentRow? Content,
+        bool IsUnsent, bool IsEdited, long? ChangeSeq)
     {
         public static readonly Expression<Func<GroupMessage, MessageRow>> Projection = m => new MessageRow(
             m.Id, m.MessageType, m.Text, m.UserId, m.StickerId, m.EventTimestamp,
             m.Content == null
                 ? null
-                : new MessageContentRow(m.Content.Id, m.Content.FileName, m.Content.ContentType, m.Content.DownloadStatus));
+                : new MessageContentRow(m.Content.Id, m.Content.FileName, m.Content.ContentType, m.Content.DownloadStatus),
+            m.UnsentAt != null, m.EditedAt != null, m.ChangeSeq);
     }
 
     /// <summary>問題6：aroundId 原本是 `OrderBy(Math.Abs(Id - anchor))`，翻成 SQL 是
@@ -454,7 +517,7 @@ public class MessagesController(
         }
 
         var textCandidates = await textQuery
-            .Select(m => new { m.Id, m.GroupId, m.UserId, m.MessageType, m.Text, m.EventTimestamp })
+            .Select(m => new { m.Id, m.GroupId, m.UserId, m.MessageType, m.Text, m.EventTimestamp, IsUnsent = m.UnsentAt != null })
             .ToListAsync(cancellationToken);
 
         var searchLimit = encryptionOptions.Value.Enabled
@@ -463,7 +526,7 @@ public class MessagesController(
 
         // 內容命中與姓名命中各自保留固定配額（見類別常數說明）——不然搜「王」這種同時是常見字
         // 又是姓氏的關鍵字，結果會被該姓氏成員的近期訊息灌滿，真正含關鍵字的訊息反而排不進來
-        var merged = new Dictionary<long, (string GroupId, string? UserId, string MessageType, string? Text, DateTimeOffset EventTimestamp)>();
+        var merged = new Dictionary<long, (string GroupId, string? UserId, string MessageType, string? Text, DateTimeOffset EventTimestamp, bool IsUnsent)>();
 
         // textCandidates 已經照 Id（＝到達順序）由新到舊排好，依序取前 SearchQuotaPerCategory 筆
         // 複驗通過的，就是最近的配額筆數，不必額外排序；先濾掉被隱藏的，避免占用配額
@@ -484,13 +547,13 @@ public class MessagesController(
             var maskedText = maskingRules.MaskText(row.GroupId, row.Text!);
             if (maskedText.Contains(q, StringComparison.OrdinalIgnoreCase))
             {
-                merged[row.Id] = (row.GroupId, row.UserId, row.MessageType, row.Text, row.EventTimestamp);
+                merged[row.Id] = (row.GroupId, row.UserId, row.MessageType, row.Text, row.EventTimestamp, row.IsUnsent);
             }
         }
 
         if (nameMatchedKeys.Count > 0)
         {
-            var nameCandidates = new List<(long Id, string GroupId, string? UserId, string MessageType, string? Text, DateTimeOffset EventTimestamp)>();
+            var nameCandidates = new List<(long Id, string GroupId, string? UserId, string MessageType, string? Text, DateTimeOffset EventTimestamp, bool IsUnsent)>();
             foreach (var group in nameMatchedKeys.GroupBy(k => k.GroupId))
             {
                 var userIds = group.Select(k => k.UserId).ToList();
@@ -499,10 +562,10 @@ public class MessagesController(
                     .Where(m => m.GroupId == group.Key && m.UserId != null && userIds.Contains(m.UserId))
                     .OrderByDescending(m => m.Id)
                     .Take(SearchCandidateLimit)
-                    .Select(m => new { m.Id, m.GroupId, m.UserId, m.MessageType, m.Text, m.EventTimestamp })
+                    .Select(m => new { m.Id, m.GroupId, m.UserId, m.MessageType, m.Text, m.EventTimestamp, IsUnsent = m.UnsentAt != null })
                     .ToListAsync(cancellationToken);
 
-                nameCandidates.AddRange(rows.Select(r => (r.Id, r.GroupId, r.UserId, r.MessageType, r.Text, r.EventTimestamp)));
+                nameCandidates.AddRange(rows.Select(r => (r.Id, r.GroupId, r.UserId, r.MessageType, r.Text, r.EventTimestamp, r.IsUnsent)));
             }
 
             // 多個成員符合姓名比對時，候選是分別各撈一批再合併的，要重新依時間排序才能正確
@@ -513,7 +576,7 @@ public class MessagesController(
                 .OrderByDescending(r => r.EventTimestamp)
                 .Take(SearchQuotaPerCategory))
             {
-                merged.TryAdd(row.Id, (row.GroupId, row.UserId, row.MessageType, row.Text, row.EventTimestamp));
+                merged.TryAdd(row.Id, (row.GroupId, row.UserId, row.MessageType, row.Text, row.EventTimestamp, row.IsUnsent));
             }
         }
 
@@ -573,7 +636,8 @@ public class MessagesController(
 
             var snippet = MessagePreviewFormatter.Format(messageType, text, maskingRules, rowGroupId);
 
-            return new MessageSearchResultDto(id, rowGroupId, groupDisplayName, displayName, snippet, eventTimestamp);
+            return new MessageSearchResultDto(
+                id, rowGroupId, groupDisplayName, displayName, snippet, eventTimestamp, kv.Value.IsUnsent);
         }).OrderByDescending(r => r.EventTimestamp).ToList();
 
         return Ok(new MessageSearchResponseDto(results, searchLimit));

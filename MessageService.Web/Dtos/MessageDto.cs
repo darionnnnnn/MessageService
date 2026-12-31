@@ -11,4 +11,6 @@ public record MessageDto(
     string? PictureUrl,
     string? AvatarIcon,
     string? StickerId,
-    bool ProfileResolved);
+    bool ProfileResolved,
+    bool IsUnsent,
+    bool IsEdited);

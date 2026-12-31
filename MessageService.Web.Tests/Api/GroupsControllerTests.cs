@@ -1278,4 +1278,61 @@ public class GroupsControllerTests : IDisposable
         Assert.Equal(1, g2.UnreadCount);
         Assert.Equal("G2-機密訊息", g2.LastMessagePreview);
     }
+
+    private static GroupMessage PreviewMessage(string id, string text, bool unsent) => new()
+    {
+        WebhookEventId = id, LineMessageId = id, GroupId = "G1", MessageType = "text", Text = text,
+        EventTimestamp = DateTimeOffset.UtcNow, ReceivedAt = DateTimeOffset.UtcNow,
+        UnsentAt = unsent ? DateTimeOffset.UtcNow : null
+    };
+
+    [Theory]
+    [InlineData(false, true, null, "last", true)]
+    [InlineData(true, false, null, "last", false)]
+    // 最後一則被隱藏而退回前一則：用前一則的狀態
+    [InlineData(true, false, "last", "previous", true)]
+    [InlineData(false, true, "last", "previous", false)]
+    // 沒有預覽
+    [InlineData(true, true, "s", "", false)]
+    public async Task GetGroups_LastMessageIsUnsent_FollowsPreviewedMessage(
+        bool previousUnsent, bool lastUnsent, string? hideKeyword, string expectedPreview, bool expected)
+    {
+        await _fixture.SeedAsync(dbContext =>
+        {
+            if (hideKeyword is not null)
+            {
+                dbContext.ViewerRules.Add(new ViewerRule
+                {
+                    Kind = ViewerRuleKind.HideKeyword, Keyword = hideKeyword, ApplyToAllGroups = true
+                });
+            }
+            dbContext.GroupMessages.Add(PreviewMessage("e1", "previous", previousUnsent));
+            dbContext.GroupMessages.Add(PreviewMessage("e2", "last", lastUnsent));
+            return Task.CompletedTask;
+        });
+
+        var group = Assert.Single((await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups"))!);
+
+        Assert.Equal(expectedPreview, group.LastMessagePreview);
+        Assert.Equal(expected, group.LastMessageIsUnsent);
+    }
+
+    [Fact]
+    public async Task GetGroups_DriftedLastMessage_RecoveredRowCarriesUnsentState()
+    {
+        await _fixture.SeedAsync(dbContext =>
+        {
+            dbContext.GroupMessages.Add(PreviewMessage("e1", "only", unsent: true));
+            return Task.CompletedTask;
+        });
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            (await dbContext.Groups.SingleAsync()).LastMessageId = 999_999;
+        });
+
+        var group = Assert.Single((await _fixture.Client.GetFromJsonAsync<List<GroupDto>>("/api/groups"))!);
+
+        Assert.Equal("only", group.LastMessagePreview);
+        Assert.True(group.LastMessageIsUnsent);
+    }
 }

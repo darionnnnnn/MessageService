@@ -1,9 +1,14 @@
 using System.Net.Http.Json;
+using System.Text.Json;
+using MessageService.Data;
 using MessageService.Models;
+using MessageService.Services;
 using MessageService.Web.Controllers.Api;
 using MessageService.Web.Dtos;
 using MessageService.Web.Tests.TestSupport;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace MessageService.Web.Tests.Api;
 
@@ -1171,5 +1176,311 @@ public class MessagesControllerTests : IDisposable
 
         var userResp = await _fixture.Client.GetAsync($"/api/groups/{GroupId}/messages?aroundId={hiddenByUserId}");
         Assert.Equal(System.Net.HttpStatusCode.NotFound, userResp.StatusCode);
+    }
+
+    // === messages/changes：收回與編輯 ===
+
+    private sealed class FixedClock(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    private async Task ApplyChangeAsync(
+        string kind, string lineMessageId, string? text = null, string groupId = GroupId, DateTimeOffset? hostNow = null)
+    {
+        var now = hostNow ?? DateTimeOffset.UtcNow;
+        using var scope = _fixture.Factory.Services.CreateScope();
+        var applier = new MessageChangeApplier(
+            scope.ServiceProvider.GetRequiredService<MessageDbContext>(),
+            new FixedClock(now),
+            NullLogger<MessageChangeApplier>.Instance);
+        Assert.True(await applier.SubmitAsync(
+            new SideEvent(kind, Guid.NewGuid().ToString("N"), groupId, lineMessageId, now, text),
+            CancellationToken.None));
+    }
+
+    private async Task<MessageChangesDto> GetChangesAsync(long? since = null, string groupId = GroupId) =>
+        (await _fixture.Client.GetFromJsonAsync<MessageChangesDto>(
+            $"/api/groups/{groupId}/messages/changes" + (since is null ? "" : $"?since={since}")))!;
+
+    /// <summary>直接種出帶流水號的訊息，只給需要指定流水號分布的案例用。</summary>
+    private Task SeedChangedAsync(IEnumerable<long> changeSeqs) =>
+        _fixture.SeedAsync(dbContext =>
+        {
+            var now = DateTimeOffset.UtcNow;
+            var index = 0;
+            foreach (var changeSeq in changeSeqs)
+            {
+                var message = TextMessage($"c{index++}", "U1", now, "changed");
+                message.UnsentAt = now;
+                message.ChangeSeq = changeSeq;
+                dbContext.GroupMessages.Add(message);
+            }
+            return Task.CompletedTask;
+        });
+
+    [Fact]
+    public async Task GetChanges_EditedAndUnsent_ReturnsFlagsAndStillMasked()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(dbContext =>
+        {
+            dbContext.MaskKeywords.Add(new MaskKeyword { Keyword = "密碼", ApplyToAllGroups = true });
+            dbContext.GroupMessages.Add(TextMessage("m1", "U1", now, "原本的文字"));
+            dbContext.GroupMessages.Add(TextMessage("m2", "U1", now, "不變"));
+            // 沒有發話者的訊息走另一條組裝分支，旗標也要帶到
+            var anonymousSender = TextMessage("m3", "U1", now, "收回我");
+            anonymousSender.UserId = null;
+            dbContext.GroupMessages.Add(anonymousSender);
+            return Task.CompletedTask;
+        });
+
+        await ApplyChangeAsync(SideEvent.EditKind, "m1", "新的密碼是1234");
+        await ApplyChangeAsync(SideEvent.UnsendKind, "m3");
+
+        var changes = await GetChangesAsync(0);
+
+        Assert.Equal(2, changes.Messages.Count);
+        var edited = changes.Messages[0];
+        Assert.True(edited.IsEdited);
+        Assert.False(edited.IsUnsent);
+        Assert.DoesNotContain("密碼", edited.Text);
+        Assert.Contains("**", edited.Text);
+        var unsent = changes.Messages[1];
+        Assert.True(unsent.IsUnsent);
+        Assert.False(unsent.IsEdited);
+        Assert.Equal("收回我", unsent.Text);
+        Assert.Empty(changes.RemovedIds);
+        Assert.Equal(2, changes.ChangeCursor);
+
+        // 清單走同一條組裝路徑
+        var page = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>($"/api/groups/{GroupId}/messages");
+        Assert.Equal(
+            [(false, true), (false, false), (true, false)],
+            page!.Messages.Select(m => (m.IsUnsent, m.IsEdited)));
+        Assert.Equal(edited.Text, page.Messages[0].Text);
+    }
+
+    [Fact]
+    public async Task GetChanges_AnonymousMode_DoesNotExposeRealName()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            (await dbContext.ViewerSettings.SingleAsync()).NameDisplayMode = NameDisplayMode.Anonymous;
+            dbContext.GroupMembers.Add(new GroupMember { GroupId = GroupId, UserId = "U1", DisplayName = "RealName", UpdatedAt = now });
+            dbContext.GroupMessages.Add(TextMessage("m1", "U1", now, "hi"));
+        });
+        await ApplyChangeAsync(SideEvent.UnsendKind, "m1");
+
+        var json = await _fixture.Client.GetStringAsync($"/api/groups/{GroupId}/messages/changes");
+
+        Assert.DoesNotContain("RealName", json);
+        var changes = JsonSerializer.Deserialize<MessageChangesDto>(json, JsonSerializerOptions.Web)!;
+        var message = Assert.Single(changes.Messages);
+        var page = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>($"/api/groups/{GroupId}/messages");
+        Assert.Equal(Assert.Single(page!.Messages).DisplayName, message.DisplayName);
+        Assert.NotEqual("RealName", message.DisplayName);
+    }
+
+    [Fact]
+    public async Task GetChanges_HiddenByKeywordOrUser_OnlyInRemovedIds_WithoutText()
+    {
+        var now = DateTimeOffset.UtcNow;
+        long byKeywordId = 0;
+        long byUserId = 0;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.ViewerRules.Add(new ViewerRule { Kind = ViewerRuleKind.HideKeyword, Keyword = "hide-me", ApplyToAllGroups = true });
+            dbContext.ViewerRules.Add(new ViewerRule { Kind = ViewerRuleKind.HideUser, UserId = "U_HIDDEN", ApplyToAllGroups = true });
+            var byKeyword = TextMessage("m1", "U1", now, "before-edit");
+            var byUser = TextMessage("m2", "U_HIDDEN", now, "secret-of-hidden-user");
+            var visible = TextMessage("m3", "U1", now, "visible");
+            dbContext.GroupMessages.AddRange(byKeyword, byUser, visible);
+            await dbContext.SaveChangesAsync();
+            byKeywordId = byKeyword.Id;
+            byUserId = byUser.Id;
+        });
+        await ApplyChangeAsync(SideEvent.UnsendKind, "m3");
+        await ApplyChangeAsync(SideEvent.EditKind, "m1", "hide-me please");
+        await ApplyChangeAsync(SideEvent.UnsendKind, "m2");
+
+        var json = await _fixture.Client.GetStringAsync($"/api/groups/{GroupId}/messages/changes?since=0");
+
+        Assert.DoesNotContain("hide-me", json);
+        Assert.DoesNotContain("before-edit", json);
+        Assert.DoesNotContain("secret-of-hidden-user", json);
+        Assert.DoesNotContain("U_HIDDEN", json);
+        var changes = JsonSerializer.Deserialize<MessageChangesDto>(json, JsonSerializerOptions.Web)!;
+        Assert.Equal("visible", Assert.Single(changes.Messages).Text);
+        Assert.Equal([byKeywordId, byUserId], changes.RemovedIds);
+        // 游標依未過濾的列計算：最後一列是被隱藏的那則
+        Assert.Equal(3, changes.ChangeCursor);
+    }
+
+    [Fact]
+    public async Task GetChanges_SameChangeSeqAcrossBatchBoundary_NoneMissed()
+    {
+        // 第 200、201 筆流水號相同，剛好被批次上限切開
+        var limit = MessagesController.ChangeBatchLimit;
+        await SeedChangedAsync(Enumerable.Range(1, limit - 1).Select(i => (long)i).Append(limit).Append(limit));
+
+        var first = await GetChangesAsync(0);
+        var second = await GetChangesAsync(first.ChangeCursor);
+
+        Assert.Equal(limit, first.Messages.Count);
+        Assert.Equal(limit, first.ChangeCursor);
+        Assert.Equal(2, second.Messages.Count);
+        Assert.Equal(limit + 1, first.Messages.Concat(second.Messages).Select(m => m.Id).Distinct().Count());
+    }
+
+    [Fact]
+    public async Task GetChanges_250Changes_TakenInTwoRounds_NoneMissed()
+    {
+        await SeedChangedAsync(Enumerable.Range(1, 250).Select(i => (long)i));
+
+        var first = await GetChangesAsync();
+        var second = await GetChangesAsync(first.ChangeCursor);
+
+        Assert.Equal(200, first.Messages.Count);
+        Assert.Equal(200, first.ChangeCursor);
+        Assert.Equal(51, second.Messages.Count);
+        Assert.Equal(250, second.ChangeCursor);
+        Assert.Equal(250, first.Messages.Concat(second.Messages).Select(m => m.Id).Distinct().Count());
+    }
+
+    [Fact]
+    public async Task GetChanges_NoNewChanges_ResendsAtMostOne_AndNegativeSinceIsZero()
+    {
+        await SeedChangedAsync([1, 2, 3]);
+
+        var first = await GetChangesAsync(-5);
+        var second = await GetChangesAsync(first.ChangeCursor);
+        var third = await GetChangesAsync(second.ChangeCursor);
+
+        Assert.Equal(3, first.Messages.Count);
+        Assert.Single(second.Messages);
+        Assert.Single(third.Messages);
+        Assert.Equal(3, third.ChangeCursor);
+    }
+
+    [Fact]
+    public async Task GetChanges_NeverChangedGroup_LoadsNoRows()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            (await dbContext.ViewerSettings.SingleAsync()).NameDisplayMode = NameDisplayMode.Anonymous;
+            dbContext.GroupMessages.Add(TextMessage("m1", "U1", now, "hi"));
+        });
+
+        var changes = await GetChangesAsync();
+
+        Assert.Empty(changes.Messages);
+        Assert.Empty(changes.RemovedIds);
+        Assert.Equal(0, changes.ChangeCursor);
+        // 沒有列被拿去組裝：匿名模式下組裝過就會指派代號
+        await _fixture.SeedAsync(async dbContext => Assert.Equal(0, await dbContext.AnonymousIdentities.CountAsync()));
+    }
+
+    [Fact]
+    public async Task GetChanges_HostClockSetBackOneDay_LaterUnsendStillReturned()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(dbContext =>
+        {
+            dbContext.GroupMessages.Add(TextMessage("m1", "U1", now, "first"));
+            dbContext.GroupMessages.Add(TextMessage("m2", "U1", now, "second"));
+            return Task.CompletedTask;
+        });
+        await ApplyChangeAsync(SideEvent.UnsendKind, "m1", hostNow: now);
+        var first = await GetChangesAsync(0);
+
+        await ApplyChangeAsync(SideEvent.UnsendKind, "m2", hostNow: now.AddDays(-1));
+        var second = await GetChangesAsync(first.ChangeCursor);
+
+        Assert.Contains(second.Messages, m => m.Text == "second" && m.IsUnsent);
+        Assert.Equal(2, second.ChangeCursor);
+    }
+
+    [Fact]
+    public async Task GetChanges_OtherGroupNotExposed()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(dbContext =>
+        {
+            var other = TextMessage("m-other", "U1", now, "other-group-text");
+            other.GroupId = "G2";
+            dbContext.GroupMessages.Add(other);
+            dbContext.GroupMessages.Add(TextMessage("m1", "U1", now, "mine"));
+            return Task.CompletedTask;
+        });
+        // 讓別群組的最大流水號大於本群組，游標混到別群組時才看得出來
+        await ApplyChangeAsync(SideEvent.EditKind, "m-other", "other-group-edited", groupId: "G2");
+        await ApplyChangeAsync(SideEvent.UnsendKind, "m-other", groupId: "G2");
+        await ApplyChangeAsync(SideEvent.UnsendKind, "m1");
+
+        var changes = await GetChangesAsync(0);
+        var page = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>($"/api/groups/{GroupId}/messages");
+
+        Assert.Equal("mine", Assert.Single(changes.Messages).Text);
+        Assert.Empty(changes.RemovedIds);
+        Assert.Equal(1, page!.ChangeCursor);
+    }
+
+    [Fact]
+    public async Task GetChanges_AfterAllMessagesDeleted_CursorShrinksAndLaterChangesArrive()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(dbContext =>
+        {
+            for (var i = 1; i <= 3; i++)
+            {
+                dbContext.GroupMessages.Add(TextMessage($"m{i}", "U1", now, $"old-{i}"));
+            }
+            return Task.CompletedTask;
+        });
+        for (var i = 1; i <= 3; i++)
+        {
+            await ApplyChangeAsync(SideEvent.UnsendKind, $"m{i}");
+        }
+        var before = await GetChangesAsync(0);
+        Assert.Equal(3, before.ChangeCursor);
+
+        (await _fixture.Client.DeleteAsync($"/api/groups/{GroupId}/messages")).EnsureSuccessStatusCode();
+        var emptied = await GetChangesAsync(before.ChangeCursor);
+        Assert.Empty(emptied.Messages);
+        Assert.Equal(0, emptied.ChangeCursor);
+
+        await _fixture.SeedAsync(dbContext =>
+        {
+            dbContext.GroupMessages.Add(TextMessage("m-new", "U1", now, "new"));
+            return Task.CompletedTask;
+        });
+        await ApplyChangeAsync(SideEvent.UnsendKind, "m-new");
+
+        var after = await GetChangesAsync(emptied.ChangeCursor);
+        Assert.Equal("new", Assert.Single(after.Messages).Text);
+        Assert.Equal(1, after.ChangeCursor);
+    }
+
+    [Fact]
+    public async Task GetMessages_ChangeCursor_OnlyOnInitialLoadAndAround()
+    {
+        var url = $"/api/groups/{GroupId}/messages";
+        var empty = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>(url);
+        Assert.Equal(0, empty!.ChangeCursor);
+
+        await SeedChangedAsync([4, 7]);
+        var initial = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>(url);
+        var id = initial!.Messages[0].Id;
+        var around = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>($"{url}?aroundId={id}");
+        var before = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>($"{url}?beforeId={id}");
+        var after = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>($"{url}?afterId={id}");
+
+        Assert.Equal(7, initial.ChangeCursor);
+        Assert.Equal(7, around!.ChangeCursor);
+        Assert.Null(before!.ChangeCursor);
+        Assert.Null(after!.ChangeCursor);
     }
 }

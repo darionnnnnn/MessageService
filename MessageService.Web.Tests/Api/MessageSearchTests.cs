@@ -617,4 +617,28 @@ public class MessageSearchTests : IDisposable
         Assert.Equal("G2", hit.GroupId);
         Assert.Equal("G2跨群關鍵字機密", hit.Snippet);
     }
+
+    [Fact]
+    public async Task Search_UnsentMessage_FlaggedOnContentAndNameMatches_SnippetUnchanged()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await _fixture.SeedAsync(async dbContext =>
+        {
+            dbContext.GroupMembers.Add(new GroupMember { GroupId = "G1", UserId = "U1", DisplayName = "小明", UpdatedAt = now });
+            (await dbContext.ViewerSettings.SingleAsync()).NameDisplayMode = NameDisplayMode.Original;
+            var unsent = TextMessage("e1", "G1", "U1", now, "收回過的腳踏車");
+            unsent.UnsentAt = now;
+            dbContext.GroupMessages.Add(unsent);
+            dbContext.GroupMessages.Add(TextMessage("e2", "G1", "U1", now.AddMinutes(1), "正常的腳踏車"));
+        });
+
+        foreach (var query in new[] { "腳踏車", "小明" })
+        {
+            var response = await _fixture.Client.GetFromJsonAsync<MessageSearchResponseDto>($"/api/messages/search?q={query}");
+
+            Assert.Equal(
+                [("正常的腳踏車", false), ("收回過的腳踏車", true)],
+                response!.Results.Select(r => (r.Snippet, r.IsUnsent)));
+        }
+    }
 }

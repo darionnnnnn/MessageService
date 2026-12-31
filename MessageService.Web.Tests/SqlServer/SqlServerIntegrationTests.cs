@@ -154,6 +154,39 @@ public class SqlServerIntegrationTests : IDisposable
         Assert.Empty(await dbContext.PendingMessageChanges.ToListAsync());
     }
 
+    [SqlServerFact]
+    public async Task MessageChanges_ChangesEndpoint_ReturnsInChangeSeqOrderWithCursor()
+    {
+        using var factory = CreateAllInOne();
+        using var client = factory.CreateClient();
+        await SendTextMessageAsync(client, "evt-c1", "m-c1", "第一則");
+        await SendTextMessageAsync(client, "evt-c2", "m-c2", "第二則");
+        await WaitForMessageAsync("evt-c1");
+        await WaitForMessageAsync("evt-c2");
+
+        await using var dbContext = CreateDbContext();
+        var applier = CreateApplier(dbContext);
+        var now = DateTimeOffset.UtcNow;
+        // 先收回後面那則、再編輯前面那則：順序要跟著流水號，不是訊息編號
+        await applier.SubmitAsync(
+            new(SideEvent.UnsendKind, "change-1", GroupId, "m-c2", now, null), CancellationToken.None);
+        await applier.SubmitAsync(
+            new(SideEvent.EditKind, "change-2", GroupId, "m-c1", now, "編輯後"), CancellationToken.None);
+
+        var url = $"/api/groups/{GroupId}/messages/changes";
+        var changes = await client.GetFromJsonAsync<MessageChangesDto>($"{url}?since=0");
+        Assert.Equal(["第二則", "編輯後"], changes!.Messages.Select(m => m.Text));
+        Assert.Equal([(true, false), (false, true)], changes.Messages.Select(m => (m.IsUnsent, m.IsEdited)));
+        Assert.Equal(2, changes.ChangeCursor);
+
+        var next = await client.GetFromJsonAsync<MessageChangesDto>($"{url}?since={changes.ChangeCursor}");
+        Assert.Equal("編輯後", Assert.Single(next!.Messages).Text);
+        Assert.Equal(2, next.ChangeCursor);
+
+        var page = await client.GetFromJsonAsync<MessagesPageDto>($"/api/groups/{GroupId}/messages");
+        Assert.Equal(2, page!.ChangeCursor);
+    }
+
     private static MessageChangeApplier CreateApplier(MessageDbContext dbContext) =>
         new(dbContext, TimeProvider.System, NullLogger<MessageChangeApplier>.Instance);
 
