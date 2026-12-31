@@ -15,7 +15,7 @@
 |---|---|---|---|---|---|
 | `/api/line/webhook` | ✓ | ✓ | ✗（路由不存在，非拒絕） | ✗ | ✓（不處理，原封轉發給 Edge） |
 | `/api/ingest/*` | 視 `Ingest:ApiKey` 而定 | ✗ | 視 `Ingest:ApiKey` 而定 | ✗ | ✗ |
-| 檢視端 UI＋API | ✓ | ✗ | ✓（可用 `Viewer:Enabled=false` 關掉，三台拓撲用） | ✓ | ✗ |
+| 檢視端 UI＋API | ✓ | ✗ | ✓（交給獨立的 Viewer 時，白名單留空就會全部擋下） | ✓ | ✗ |
 | 直連主資料庫 | ✓ | ✗ | ✓ | ✓ | ✗ |
 | 本機 outbox＋排空 | ✓ | ✓ | 只在佇列檔存在時（送完換角色前殘留的訊息） | ✗ | ✗（零狀態，不緩衝） |
 | 保留期清除 | ✓ | ✗ | ✓ | ✗（即使直連資料庫也不跑，避免三台拓撲下跟 Core 搶著清同一張表） | ✗ |
@@ -88,24 +88,24 @@ Warning 以上、今日 log 檔尾、以及 EdgeProxy 那台的同一份緩衝�
 
 Edge 與 EdgeProxy 的關係由兩個設定決定，可以組出三種環境：
 
-| 環境 | LINE Console 的 Webhook URL | `Line:OutboundVia`（Edge 端） | Edge 需要對外網路？ |
+| 環境 | LINE Console 的 Webhook URL | `Line:OutboundProxyBaseUrl`（Edge 端） | Edge 需要對外網路？ |
 |---|---|---|---|
-| 完全不用 proxy | 直指 Edge | `Direct`（預設） | 需要（收 webhook＋打 LINE API） |
-| proxy 進、Edge 出 | 指向 EdgeProxy | `Direct`（預設） | 需要（打 LINE API） |
-| 全走 proxy | 指向 EdgeProxy | `EdgeProxy` | **不需要** |
+| 完全不用 proxy | 直指 Edge | 不填 | 需要（收 webhook＋打 LINE API） |
+| proxy 進、Edge 出 | 指向 EdgeProxy | 不填 | 需要（打 LINE API） |
+| 全走 proxy | 指向 EdgeProxy | EdgeProxy 的位址 | **不需要** |
 
 第三種下 Edge 對 LINE 的四類 outbound（媒體、貼圖、群組／成員名稱、頭貼圖檔）
 全部改經 EdgeProxy 轉發，Edge 可以完全沒有 internet。
 
 `EdgeProxy:TargetBaseUrl` 的目標不限於 Edge：單機的 `AllInOne` 主機在內網、沒有合法憑證時，
-把它指向那台 `AllInOne` 也成立（`Line:OutboundVia` 在 `AllInOne` 上同樣有作用）。
+把它指向那台 `AllInOne` 也成立（`Line:OutboundProxyBaseUrl` 在 `AllInOne` 上同樣有作用）。
 
 ### 防火牆方向
 
 | 需要開通 | 什麼情況下需要 |
 |---|---|
 | proxy → Edge | 用 EdgeProxy 收 webhook 時（轉發 webhook） |
-| **Edge → proxy** | `Line:OutboundVia=EdgeProxy` 時（LINE outbound 走 proxy）——**與上一條反向**，只開了 proxy→Edge 的環境要另外開通這一條 |
+| **Edge → proxy** | 填了 `Line:OutboundProxyBaseUrl` 時（LINE outbound 走 proxy）——**與上一條反向**，只開了 proxy→Edge 的環境要另外開通這一條 |
 | Core ↔ Edge | 依 `Ingest:Channel` 而定，見上方「通道方向」 |
 
 ### EdgeProxy 上的兩組路由與白名單
@@ -149,17 +149,17 @@ Edge 打 Core 的 `GET /api/ingest/profiles/stale`。**拉取方向（`Ingest:Ch
 
 - **一台**：`Mode=AllInOne`。
 - **兩台**：有兩種切法，選哪一種看「收 webhook 的主機碰不碰得到資料庫」：
-  - **A. `AllInOne`（`Viewer:Enabled=false`）＋獨立的 `Viewer`**——webhook 主機碰得到資料庫，
+  - **A. `AllInOne`（檢視端白名單留空）＋獨立的 `Viewer`**——webhook 主機碰得到資料庫，
     純粹是想把網頁流量隔開（例如檢視端要開放給更多同事、不想讓瀏覽流量跟收錄行程搶
     資源）。沒有 ingest API、沒有 outbox 跨主機轉送、沒有 `Ingest:ApiKey` 要兩邊對齊，
     維運成本比 B 低很多。**硬前提：必須用 SQL Server**——`Viewer` 那台要直連跟 `AllInOne`
     那台同一顆資料庫，SQLite 是本機檔案，跨主機透過網路磁碟共用同一個 `.db` 檔案不可行
-    （見 `appsettings.Production.Viewer.json` 的說明）。還在用 SQLite 的話只能選 B。
+    。還在用 SQLite 的話只能選 B。
   - **B. `Edge` ＋ `Core`**——webhook 主機在 DMZ、碰不到資料庫所在的內網，才需要這一種。
     Core 那台繼續用 SQLite 也可以。
   - 沒有網段隔離需求、而且已經在用 SQL Server 時，選 A 不要選 B；有 DMZ 隔離需求，或還在
     用 SQLite，選 B。
-- **三台**：Edge＋Core（`Viewer:Enabled=false`，只做資料庫與 ingest API）＋獨立的 Viewer
+- **三台**：Edge＋Core（檢視端白名單留空，只做資料庫與 ingest API）＋獨立的 Viewer
   （純檢視端）。
 
 推導邏輯全部收斂在 `MessageService.Services.DeploymentCapabilities.Derive`
@@ -180,7 +180,7 @@ Edge 打 Core 的 `GET /api/ingest/profiles/stale`。**拉取方向（`Ingest:Ch
 | （無） | `Viewer:Enabled`（`bool?`） | 新增，三台拓撲用；未設定時依模式推導預設值 |
 | （無） | `Http:UseHttpsRedirection`（`bool`，預設 `false`） | 新增，IIS 直接綁 HTTPS 的部署不需要應用層再轉址一次 |
 | （無） | `Database:AutoMigrate`（`bool`，預設 `true`） | 新增，啟動時自動跑 `Database.Migrate()`；**三台拓撲請只在 Core 開、Viewer 設 `false`**（鎖不跨機器，見 DEPLOYMENT-GUIDE） |
-| （無） | `Database:SqliteBusyTimeoutMs`／`ContentDownload:ClaimLeaseMinutes`／`ContentDownload:MaxPendingIdsPerScan` | 新增，說明見 README 設定表 |
+| （無） | `Database:SqliteBusyTimeoutMs`／`ContentDownload:ClaimLeaseMinutes`／`ContentDownload:MaxPendingIdsPerScan` | 新增，說明見 [SETTINGS.md](SETTINGS.md) |
 | （無） | `EdgeProxy:TargetBaseUrl`（必填）／`EdgeProxy:TimeoutSeconds`（預設 10） | 新增，只有 `Deployment:Mode=EdgeProxy` 會用到（見上方「EdgeProxy」） |
 | （無） | `Ingest:Channel`（預設 `Auto`）／`Ingest:EdgeBaseUrl`（預設空）／`Ingest:PullIntervalSeconds`／`Ingest:PullActivationSeconds`／`Ingest:PullFailureMaxBackoffSeconds`／`Ingest:PullStagingMaxBytes`／`Ingest:ChannelProbeIntervalMinutes` | 新增，通道方向相關；全部有預設值，不改設定即維持推送行為（見上方「通道方向」） |
 
@@ -334,9 +334,7 @@ Core 則沒有問題（參數預設值就是舊行為）。`startupAgeSeconds`�
 
 ## 設定
 
-模式判斷本身只看 `Deployment:Mode`；其餘設定鍵（`Line:OutboundHere`、`Viewer:Enabled`、
-`Ingest:*`、`Database:*`、`Heartbeat:*` 等）的完整清單與說明見
-[README.md](../README.md#收錄) 的設定表，這裡不重複一份。
+要填的設定見 [README.md](../README.md#設定)，其他有預設值的見 [SETTINGS.md](SETTINGS.md)。
 
 合併專案與模式改名的原因、逐項設計決策的推演過程、雙行程端到端驗證紀錄見
 [docs/history/DEPLOYMENT-MODES-DECISIONS.md](history/DEPLOYMENT-MODES-DECISIONS.md)。
@@ -387,8 +385,8 @@ Core 則沒有問題（參數預設值就是舊行為）。`startupAgeSeconds`�
 - **待下載內容的回收最多延遲一個重掃週期**：`ContentDownloadService` 除了啟動時掃一次，
   之後每隔 `ContentDownload:RequeueIntervalMinutes`（預設 15 分鐘）重掃一次 `Pending` 與
   仍可重試的 `Failed`。Core 端補出但由 Edge 端下載的 `Pending` 項目最壞要等一個週期才會被撿回。
-  `Downloading` 走**認領租約**（`ClaimedAt`／`ClaimedBy`，回收規則與啟動掃描條件見 README
-  設定表的 `ContentDownload:ClaimLeaseMinutes`），別台主機或同站台兄弟行程正在下載中的內容
+  `Downloading` 走**認領租約**（`ClaimedAt`／`ClaimedBy`，回收規則見
+  [SETTINGS.md](SETTINGS.md) 的 `ContentDownload:ClaimLeaseMinutes`），別台主機或同站台兄弟行程正在下載中的內容
   不會被誤收。把間隔設為 0 會退回「只在啟動時掃一次」。
   ownerId 的粒度是站台，因此有兩個部署前提：**不可啟用 ASP.NET Core Module 的 shadow copy**
   （BaseDirectory 每次啟動都變，ownerId 會退回每行程一個，啟動掃描就認不出自己的孤兒）、
@@ -401,7 +399,7 @@ Core 則沒有問題（參數預設值就是舊行為）。`startupAgeSeconds`�
   相對時間換算）。
 - **單輪掃描有上限**：`ContentDownload:MaxPendingIdsPerScan`（預設 5000）限制一輪最多撈多少
   待處理內容，Id 小的先處理，其餘留給下一輪（被截斷時會記一筆 log，等級依
-  `RequeueIntervalMinutes` 而定，見 README 設定表）。沒有上限時，
+  `RequeueIntervalMinutes` 而定：有週期重掃時是 Information，設 0 時是 Warning）。沒有上限時，
   積壓幾十萬筆會整包載入記憶體，而且 SQL Server 端會撞到 2100 個查詢參數的硬上限——
   積壓越嚴重越跑不動。
 - **同一個角色不支援部署兩台**（例如為了 HA 開兩台 Core）：維護類背景工作靠「每個角色恰好

@@ -5,7 +5,7 @@
 本專案的 Markdown 文件分成兩層，動筆前後都要遵守：
 
 - **現行文件**：repo 根目錄的 `README.md` 與 `docs/*.md`（`DEPLOYMENT-GUIDE`、`DEPLOYMENT-MODES`、
-  `ENCRYPTION`、`LINE-BOT-SETUP`、`BACKLOG`）。只寫「現在就是如此」的事實。
+  `SETTINGS`、`ENCRYPTION`、`LINE-BOT-SETUP`、`BACKLOG`）。只寫「現在就是如此」的事實。
   `BACKLOG.md` 是例外中的例外：它記的是「已評估、確定要做、還沒排進任何一輪」的項目，
   寫到「下一輪規劃時不必重新核對」的程度；排進某一輪就搬進該輪 PLAN 並從這裡刪除。
 - **`docs/current/`**：進行中輪次的工作文件（計畫、回饋清單、驗收紀錄）。新一輪開工就建在這裡。

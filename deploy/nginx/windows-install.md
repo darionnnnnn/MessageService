@@ -66,6 +66,8 @@ Start-ScheduledTask ms-nginx
 curl.exe -s -o NUL -w "%{http_code}" -X POST -d "{}" https://你的網域/api/line/webhook
 ```
 
+沒有啟用 `webhook.conf` 時這裡是 `404`，改照 [DEPLOYMENT-GUIDE.md](../../docs/DEPLOYMENT-GUIDE.md#j3-檢視端前加-nginx) 的 J3 確認檢視端。
+
 ## 4. 日常操作
 
 **改設定**：先檢查，通過才重新載入，再看 log 有沒有新錯誤。

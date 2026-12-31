@@ -19,7 +19,9 @@
 文件：
 
 1. 先完成 [Part A](#part-aline-bot-建立與金鑰)：建立 Bot、取得兩把金鑰，並**允許 Bot 加入群組**
-2. `dotnet publish MessageService.Web -c Release -o C:\Deploy\MessageService`
+2. 伺服器先裝好 IIS 與 .NET 10 Hosting Bundle（[D1](#d1-安裝-iis-與-net-hosting-bundle)）。在裝有
+   .NET 10 SDK 的電腦（可以不是伺服器）取得原始碼，執行
+   `dotnet publish MessageService.Web -c Release -o C:\Deploy\MessageService`，把成品與 `deploy\` 資料夾帶到伺服器
 3. 複製 `deploy/appsettings.Production.AllInOne.json` 到站台目錄，**檔名原樣保留**
    （檔名後綴就是這台的部署角色）
 4. 填三個值：`Line:ChannelSecret`、`Line:ChannelAccessToken`、`Viewer:AllowedClientIps`
@@ -42,9 +44,9 @@
 1. **一台包辦（AllInOne）還是拆機？**
    - 收 webhook 的主機碰得到資料庫、單機就夠 → **AllInOne** 一台（多數情況選這個）
    - 收 webhook 的主機碰得到資料庫，但想把網頁流量隔開成獨立一台 → **AllInOne
-     （`Viewer:Enabled=false`）＋獨立 `Viewer`** 兩台（硬前提：要用 SQL Server，見下一點）
+     （檢視端白名單留空）＋獨立 `Viewer`** 兩台（硬前提：要用 SQL Server，見下一點）
    - webhook 要對外曝露在 DMZ、資料庫在內網連不到 → **Edge + Core** 兩台拆機
-   - 想讓檢視端獨立一台、Core 專職資料庫與 ingest → **Edge + Core + Viewer** 三台
+   - 想讓檢視端獨立一台、Core 專職資料庫與 ingest → **Edge + Core + Viewer** 三台（同樣要用 SQL Server）
    - 五種角色的能力矩陣、兩台拓撲兩種切法的完整比較見 [DEPLOYMENT-MODES.md](DEPLOYMENT-MODES.md)
 2. **SQL Server 還是 SQLite？**
    - 正式環境、多人同時查詢 → SQL Server：填 `ConnectionStrings:SqlServer` 就好，不用另外設
@@ -53,13 +55,16 @@
    - 單機小規模、省成本 → SQLite（單一檔案，什麼都不用填，本文件預設值）
    - 單機部署（AllInOne）額外多一層保護：填了 SQL Server 連線字串但啟動時連不上／schema
      不對，會自動改用本機 SQLite 撐起服務（`Database:SqliteFallback`，預設開啟），不會直接
-     打不開站台；拆機模式（Edge／Core／Viewer）沒有這層，設定錯誤會直接啟動失敗
+     打不開站台。拆機模式沒有這層：Core 連不上會啟動失敗；Viewer 只在漏填連線字串時擋下，
+     填錯時站台照常啟動，要用 `GET /healthz/ready` 確認（連不上回 503）
+   - SQL Server 沒有安裝受信任的憑證時，連線字串要加 `TrustServerCertificate=True`，否則加密連線會失敗
 3. **要不要開應用層加密？**（選用，跳到 [Part G](#part-g選用開啟應用層加密)）
 
 ## 需要準備的東西
 
 | 項目 | 說明 |
 |---|---|
+| .NET 10 SDK 與本專案原始碼 | 發佈程式的那台電腦要有，可以不是伺服器 |
 | .NET 10 Hosting Bundle | IIS 主機要裝，讓 IIS 認得 ASP.NET Core Module |
 | Windows Server + IIS | 或任何能跑 Kestrel 的主機 |
 | SQL Server 執行個體 | 選 SQL Server 才需要 |
@@ -106,6 +111,29 @@ dotnet publish MessageService.Web -c Release -o C:\Deploy\MessageService
 > - Web Deploy 同步刪除、砍資料夾重解壓沒有等效的保護，請改用覆蓋式重佈；
 >   要堅持使用，就先照 [D3](#d3-資料夾權限) 把資料庫搬到站台目錄以外，設定檔重佈後自行放回。
 
+### 升級既有站台
+
+設定檔不用改，照下面的順序做：
+
+1. 到 LINE Console 確認 **Webhook redelivery** 已開。停機期間的訊息要靠 LINE 重送
+2. 開檢視端設定頁的「主機狀態」。**顯示救援模式**時，代表填了 SQL Server 但實際在用本機 SQLite：
+   升級後若連得上 SQL Server，就會改用那邊的（可能是空的）資料庫。要繼續用現有資料，先移除
+   `ConnectionStrings:SqlServer` 再升級
+3. 檢查站台設定檔有沒有下面兩種寫法，有的話先確認結果是你要的：
+
+   | 寫法 | 結果 |
+   |---|---|
+   | 填了 `ForwardedHeaders:KnownProxies` 或 `KnownNetworks`，沒寫 `UseForwardedHeaders` | 採信那些代理送來的來源位址 |
+   | 填了 `Line:OutboundProxyBaseUrl`，沒寫 `Line:OutboundVia` | 對 LINE 的請求走那個代理 |
+
+4. 停應用程式集區，備份整個站台目錄（含設定檔與 `Db\`）。資料庫不在站台目錄裡的另外備份
+5. 用覆蓋式重佈放上新的程式檔 → 啟動 → `GET /healthz/ready` 回 200
+
+拆機時逐台做，順序是 Core → Viewer → Edge。
+
+**回退**：停集區 → 用備份還原**程式檔**，`Db\` 不還原 → 啟動。設定檔若用了上面兩種省略的寫法，
+要先補上 `UseForwardedHeaders: true` 與 `Line:OutboundVia: EdgeProxy`，舊的程式檔不會自動判斷。
+
 ---
 
 ## Part C：設定站台目錄下的站台設定檔
@@ -127,14 +155,42 @@ dotnet publish MessageService.Web -c Release -o C:\Deploy\MessageService
 
 1. 把對應的樣板**複製**到該主機的站台目錄，**檔名原樣保留**（例如
    `appsettings.Production.Edge.json`）——啟動時會依檔名後綴判別這台主機的角色
-2. 填上機密：`Line:ChannelSecret`／`ChannelAccessToken`、`Ingest:ApiKey`、連線字串
-   （`ConnectionStrings:Sqlite` 或 `SqlServer`）、要加密的話還有 `Encryption:Key`
-3. 填上該主機實際的白名單網段：`Viewer:AllowedClientIps`（檢視端使用者的辦公室網段）
-   與／或 `Ingest:AllowedClientIps`（Edge 主機的對外 IP）——**兩個是分開的設定，語意不同，
-   不要填反**
-4. 三台拓撲時，Core 那台額外加一行 `"Viewer": { "Enabled": false }`，把檢視端交給獨立的
-   Viewer 主機負責；兩台拓撲的切法 A（AllInOne＋獨立 Viewer）則是 AllInOne 那台加這一行，
-   見 [DEPLOYMENT-MODES.md](DEPLOYMENT-MODES.md) 的兩台拓撲說明
+2. 填樣板裡的空白值。已經有值的（Edge 的 `Deployment:Mode`、Viewer 的 `Database:*`）是防呆用的，不要刪
+
+| 樣板 | 要填 |
+|---|---|
+| AllInOne | `Line:ChannelSecret`、`Line:ChannelAccessToken`、`Viewer:AllowedClientIps` |
+| Edge | `Line:ChannelSecret`、`Line:ChannelAccessToken`、`Ingest:BaseUrl`、`Ingest:ApiKey` |
+| Core | `Ingest:ApiKey`（與 Edge 相同）、`Ingest:AllowedClientIps`（Edge 的 IP）、`Viewer:AllowedClientIps` |
+| Viewer | `ConnectionStrings:SqlServer`、`Viewer:AllowedClientIps` |
+| EdgeProxy | `EdgeProxy:TargetBaseUrl` |
+
+- `Viewer:AllowedClientIps` 是**開檢視端的人**的網段，`Ingest:AllowedClientIps` 是**另一台主機**的 IP，不要填反。
+- **有獨立的 Viewer 主機時**，Core 或 AllInOne 要自己加上 `ConnectionStrings:SqlServer`，與 Viewer 填同一個
+  資料庫；AllInOne 另外加 `Database:SqliteFallback=false`。漏了的話兩台都會啟動，但訊息存在本機 SQLite，
+  Viewer 看不到。這台的 `Viewer:AllowedClientIps` 留空，就會擋下所有人。
+- 金鑰、網址與連線字串漏掉時站台起不來，`logs/` 會一次列出全部缺少的設定。**白名單漏填不會擋**：
+  站台照常啟動，但拒絕所有來源（403）。
+- 樣板沒有的設定都有預設值。加了某一層才要填的見 [README.md](../README.md#設定)，其餘見 [SETTINGS.md](SETTINGS.md)。
+
+### 加上樣板沒有的設定
+
+文件裡的 `A:B` 代表 `A` 區段裡的 `B`。以 `Line:OutboundProxyBaseUrl` 為例，加好的 `Line` 區段是：
+
+```json
+"Line": {
+  "ChannelSecret": "...",
+  "ChannelAccessToken": "...",
+  "OutboundProxyBaseUrl": "https://既有網域/MSLine"
+},
+```
+
+- **先停應用程式集區再改。** 站台執行中存到格式錯誤的檔案，檢視端會立刻對所有人回 403，
+  下次重啟則整站起不來。
+- 前一行的行尾要補逗號。
+- 同一個鍵只能出現一次。檔案裡已經有就改它的值，再貼一份會啟動失敗。
+- 值裡的反斜線要寫兩個，例如 `Server=SQLHOST\\SQLEXPRESS`、`C:\\ProgramData\\MessageService`。
+- 格式錯誤時站台起不來，`logs/` 會寫出是哪個檔案的第幾行。
 
 `ASPNETCORE_ENVIRONMENT=Production`（已內建在 `web.config`）會讓 ASP.NET Core 自動載入
 `appsettings.Production.json`；帶模式後綴的那份（`appsettings.Production.<模式>.json`）由程式
@@ -277,22 +333,19 @@ SQLite 把 `--context` 換成 `SqliteMessageDbContext`、連線字串用 `Data S
 
 ### 既有 SQLite 環境升級到新的預設資料庫路徑
 
-**這一節只適用於「按舊版樣板部署過」的既有環境**——舊版樣板把 `messages.db`／`outbox.db`
-直接指到站台目錄本身（跟 `dotnet publish -o` 的輸出目錄同一個路徑），新版樣板改成站台目錄下
-的 `Db\` 子資料夾。全新部署直接用新樣板即可，不用管這段。
+**這一節只適用於「按舊版樣板部署過」的既有環境**——那份設定把 `messages.db`／`outbox.db`
+直接指到站台目錄本身（跟 `dotnet publish -o` 的輸出目錄同一個路徑），預設位置則是站台目錄下
+的 `Db\` 子資料夾。全新部署不用管這段。
 
-升級步驟：
+**可做可不做**：設定檔維持原樣，就會繼續使用舊位置的檔案。要搬的話，下面第 3、4 步必須一起做，
+只做其中一步會開到全新的空資料庫（舊資料還在原來的檔案裡，只是沒有讀它）。
 
 1. 停掉站台
 2. 在站台目錄下建立 `Db\` 子資料夾
 3. 把既有的 `messages.db`／`messages.db-wal`／`messages.db-shm`（若存在）與
    `outbox.db`／`outbox.db-wal`／`outbox.db-shm`（若存在）搬進 `Db\`
-4. 把 `appsettings.Production.json` 換成新版樣板的內容（或至少把 `ConnectionStrings`
-   段落換成新版的 `Db/messages.db`／`Db/outbox.db`）
+4. 刪掉站台設定檔裡的 `ConnectionStrings:Sqlite` 與 `ConnectionStrings:Outbox`（預設就是 `Db\` 底下的檔案）
 5. 啟動站台，確認 log 沒有錯誤、資料照舊完整
-
-不搬檔案也不會啟動失敗——程式會依新的預設路徑在 `Db\` 建一個全新的空資料庫，只是舊資料
-「看起來消失了」（其實還在站台目錄下的舊路徑，只是程式不再讀它），所以務必照上面的步驟搬檔案。
 
 ---
 
@@ -325,9 +378,9 @@ SQLite 把 `--context` 換成 `SqliteMessageDbContext`、連線字串用 `Data S
 SQLite 檔案（`messages.db`／`outbox.db`）預設就放在站台目錄下的 `Db\` 子資料夾，自動涵蓋
 在內，不用另外設定；程式第一次啟動時會自動建立這個子資料夾。
 
-只有把 `ConnectionStrings` 改指到站台目錄以外的絕對路徑時（見
-[appsettings.Production.AllInOne.json](../deploy/appsettings.Production.AllInOne.json) 的
-說明——通常是因為重佈方式會清空整個站台目錄），才需要額外對那個路徑授權，可以用
+只有把 `ConnectionStrings` 改指到站台目錄以外的絕對路徑時（例如
+`"Sqlite": "Data Source=C:\\ProgramData\\MessageService\\messages.db"`，
+通常是因為重佈方式會清空整個站台目錄），才需要額外對那個路徑授權，可以用
 `Set-AppPool.ps1 -DataDirectory` 一次做掉（見 D4）。
 
 ### D4. 設定應用程式集區常駐執行（重要，容易漏掉）
@@ -385,14 +438,15 @@ Core 的 ingest API，Core 沒起來的話 Edge 只是把事件暫存在本機 o
 適用情境：webhook 要對外曝露（DMZ），資料庫在內網連不到對外主機——也就是
 [DEPLOYMENT-MODES.md](DEPLOYMENT-MODES.md) 兩台拓撲裡的切法 B。如果選的是切法 A
 （`AllInOne`＋獨立 `Viewer`），不需要這個 Part：沒有 ingest API、沒有 outbox 跨主機轉送、
-沒有 `Ingest:ApiKey` 要對齊，照 Part C 的樣板說明填完就好。除了 Part D 的一般步驟，
+沒有 `Ingest:ApiKey` 要對齊，照 Part C 填完就好（含「有獨立的 Viewer 主機時」那一條）。除了 Part D 的一般步驟，
 拆機模式（Edge＋Core）還要注意：
 
 ### E1. Edge ↔ Core 的共用設定
 
 - `Ingest:ApiKey`：**兩端必須逐字相同**，這是收發雙方的共用密鑰
 - `Ingest:BaseUrl`（只有 Edge 要設）：指向 Core 主機的網域，例如 `https://core-host.example/`
-- `Ingest:AllowedClientIps`（只有 Core 要設）：Edge 主機的對外 IP，不是辦公室網段
+- `Ingest:AllowedClientIps`（Core 要設）：Edge 連過來時 **Core 看到的來源 IP**，通常是 Edge 的內網或 DMZ 位址，
+  不是公網 IP，也不是辦公室網段。由 Core 主動輪詢時 Edge 也要設，見 E1b
 
 ### E1b. 防火牆只開通 core→edge 時
 
@@ -420,10 +474,11 @@ LINE 要求 webhook URL 是合法憑證的 HTTPS。Edge 主機在內網、沒有
 `EdgeProxy:TargetBaseUrl` 指向誰不限於 Edge：單機的 `AllInOne` 主機在內網、同樣沒有憑證時，
 把它指向那台 `AllInOne` 即可，本節其餘步驟完全相同。
 
-1. **在對外伺服器建立 application**：IIS 管理員 →既有站台上按右鍵→「加入應用程式」，
-   別名填 `MSLine`（對外 URL 就是 `https://既有網域/MSLine`），實體路徑指向新的發行目錄。
+1. **在對外伺服器建立 application**：先在 IIS 管理員新增一個應用程式集區（例如 `MSLineProxy`），
+   再到既有站台上按右鍵→「加入應用程式」，別名填 `MSLine`（對外 URL 就是 `https://既有網域/MSLine`），
+   **應用程式集區選剛才新增的那個**，實體路徑指向新的發行目錄。
    沿用既有站台的 443 繫結與憑證，不必新增網域或憑證。
-2. **應用程式集區**：建一個新集區，然後跑 `deploy/Set-AppPool.ps1` 把設定固化下來——
+2. **集區常駐**：跑 `deploy/Set-AppPool.ps1` 把設定固化下來——
    **這一步不能省**，理由見 D4（proxy 是被動行程，閒置回收必定發生，且沒有任何徵兆）：
 
    ```powershell
@@ -434,10 +489,8 @@ LINE 要求 webhook URL 是合法憑證的 HTTPS。Edge 主機在內網、沒有
    不需要 CLR），不必再到 IIS 管理員手動選。
    那台若還沒跑過 ASP.NET Core 站台，需要先裝一次 .NET 10 Hosting Bundle。
 3. **發行**：用**同一份** MessageService.Web 發行產物，站台設定檔直接用
-   `deploy/appsettings.Production.EdgeProxy.json` 樣板（檔名原樣保留）填——只有兩個設定要填：
-   `EdgeProxy:TargetBaseUrl` 指向 Edge（例 `http://192.0.2.10/MSLine`），
-   以及視需要調整的 `EdgeProxy:TimeoutSeconds`（這個值在啟動時讀取一次，改了要重啟站台
-   才生效，跟設定頁那些免重啟的機密設定不同）。
+   `deploy/appsettings.Production.EdgeProxy.json` 樣板（檔名原樣保留），只要填一個值：
+   `EdgeProxy:TargetBaseUrl` 指向 Edge（例 `http://192.0.2.10/MSLine`）。
 4. **防火牆**：只需開通 proxy→Edge 單向。Edge 端的 `Ingest:AllowedClientIps`
    **不用為此加東西**——那份白名單保護的是 `/api/edge/*`，webhook 端點靠簽章驗證。
 5. **LINE Console**：Webhook URL 改成 `https://既有網域/MSLine/api/line/webhook`，
@@ -446,13 +499,14 @@ LINE 要求 webhook URL 是合法憑證的 HTTPS。Edge 主機在內網、沒有
 
 驗證順序（在對外伺服器上跑）：
 
-```bash
-curl -i -X POST https://既有網域/MSLine/api/line/webhook -H "Content-Type: application/json" -d "{}"
+```powershell
+curl.exe -i -X POST https://既有網域/MSLine/api/line/webhook -H "Content-Type: application/json" -d "{}"
 ```
 
 回 **401** 就是整條鏈都通了——proxy 轉發成功、Edge 收到並執行簽章驗證後拒絕這個沒簽章的
 假請求。回 502 表示 proxy 連不到 Edge（查防火牆與 `EdgeProxy:TargetBaseUrl`）；
-回 404 表示 proxy 自己的路由沒對上（查 application 別名與 URL 路徑）。
+回 404 表示路徑沒對上：查 application 別名與 URL，以及 `EdgeProxy:TargetBaseUrl` 有沒有漏掉 Edge 的
+子應用程式路徑（Edge 的 404 會原樣傳回）。
 
 之後發一則真訊息，Edge 的 log 應出現 `Queued ... to outbox`。
 
@@ -465,16 +519,16 @@ curl -i -X POST https://既有網域/MSLine/api/line/webhook -H "Content-Type: a
 
 E1c 只把 webhook「進來」的方向搬到 proxy；Edge 對 LINE 的 outbound（下載媒體、貼圖、
 查群組／成員名稱、下載頭貼）預設仍是自己直連 internet。Edge 那台完全沒有對外網路時，
-再加這兩步：
+再加這三步：
 
-1. **Edge 端**設定：
+1. **Edge 端**在站台設定檔的 `Line` 區段填這個鍵（已經有就改它的值），填了就會走代理。
+   寫法見[加上樣板沒有的設定](#加上樣板沒有的設定)：
 
    ```json
-   "Line": {
-     "OutboundVia": "EdgeProxy",
-     "OutboundProxyBaseUrl": "https://既有網域/MSLine"
-   }
+   "OutboundProxyBaseUrl": "https://既有網域/MSLine"
    ```
+
+   設定檔裡有寫 `"OutboundVia": "Direct"` 的話要整行刪掉，否則仍然是直連（log 會有一則 Warning）。
 
 2. **EdgeProxy 端**設定 `EdgeProxy:AllowedClientIps`，填 Edge 主機的 IP
    （**空清單＝全擋**，不填的話 Edge 的每個 outbound 都會吃 403）。
@@ -484,8 +538,8 @@ E1c 只把 webhook「進來」的方向搬到 proxy；Edge 對 LINE 的 outbound
 
 驗證（在 Edge 主機上跑，`<KEY>` 換成 `Line:ChannelAccessToken`）：
 
-```bash
-curl -i -H "Authorization: Bearer <KEY>" https://既有網域/MSLine/line/api/v2/bot/info
+```powershell
+curl.exe -i -H "Authorization: Bearer <KEY>" https://既有網域/MSLine/line/api/v2/bot/info
 ```
 
 回 200 並帶 bot 資訊就是整條鏈通了。回 403 表示 `EdgeProxy:AllowedClientIps` 沒把 Edge 的 IP
@@ -496,7 +550,7 @@ curl -i -H "Authorization: Bearer <KEY>" https://既有網域/MSLine/line/api/v2
 Edge 提供一個極簡設定頁 `/edge-admin`，分三個分頁：**設定**、**連線測試**、**錯誤排查**。
 
 **設定**分頁可以在不重啟站台的情況下改幾個常動的設定，存檔後**立即生效**。設定值以
-DPAPI（機器層級）加密後存在 `Db\edge-settings.dat`，優先權高於 `appsettings.json`。
+DPAPI（機器層級）加密後存在 `Db\edge-settings.dat`，優先權高於站台設定檔。
 
 **開啟方式**：在站台設定檔（`appsettings.Production.Edge.json`）加白名單（**這個鍵只能放在這裡**）：
 
@@ -509,7 +563,7 @@ DPAPI（機器層級）加密後存在 `Db\edge-settings.dat`，優先權高於 
 
 **能改的設定**：LINE Channel Secret／Channel Access Token、Ingest 共用金鑰、
 Ingest 允許來源 IP、Webhook 來源限制（模式與允許 IP）。
-其餘設定（部署模式、各種逾時）仍在 `appsettings.json`——它們決定啟動時要註冊哪些服務，
+其餘設定（部署模式、各種逾時）仍在站台設定檔——它們決定啟動時要註冊哪些服務，
 本來就不可能熱生效。例外是 `Line:OutboundVia`／`Line:OutboundProxyBaseUrl`：改檔案即對
 outbound client 生效，不需重啟。
 
@@ -580,8 +634,8 @@ LINE outbound，這個分頁只顯示說明、沒有按鈕。
 「工作處理程序最大數目」保持在 1。
 
 **加密檔讀不出來時**：加密檔綁這台機器，複製到別台、或還原映像到不同硬體後就解不開。
-這種情況下設定值退回 `appsettings.json`，設定頁頂端會出現一則紅色警示說明目前的狀況
-（log 也會記一則 Error）。只要 `appsettings` 裡還留著機密（見上一段），站台照常啟動、
+這種情況下設定值退回站台設定檔，設定頁頂端會出現一則紅色警示說明目前的狀況
+（log 也會記一則 Error）。只要站台設定檔裡還留著機密（見上一段），站台照常啟動、
 設定頁進得去，重新填一次並存檔就會覆寫成這台機器解得開的新檔。
 退回的舊值多半已經不是 LINE 那邊現在用的那把，這段期間 webhook 會驗簽失敗回 401——
 站台起得來的意義是讓設定頁有得進，不是讓服務照常運作，所以看到警示要儘快處理。
@@ -822,7 +876,7 @@ SQL Server 沒有這個問題，不需要對應的步驟。
 
   | 存檔就生效 | 要回收集區 |
   |---|---|
-  | `Viewer:AllowedClientIps`、`Ingest:AllowedClientIps`、`EdgeProxy:AllowedClientIps`、`WebhookSource:*`、兩把 LINE 金鑰、`Line:OutboundVia`、`Line:OutboundProxyBaseUrl` | `ForwardedHeaders:*`、`Viewer:Enabled`、`Ingest:ApiKey`（從無到有）、`Ingest:BaseUrl`、`Ingest:EdgeBaseUrl`、`Ingest:Channel`、`EdgeProxy:TargetBaseUrl`、`Database:*`、`ConnectionStrings:*` |
+  | 所有 `AllowedClientIps` 白名單、`WebhookSource:*`、兩把 LINE 金鑰、`Line:OutboundVia`、`Line:OutboundProxyBaseUrl`、更換 `Ingest:ApiKey` | `ForwardedHeaders:*`、`Viewer:Enabled`、`Ingest:ApiKey`（從無到有）、`Ingest:BaseUrl`、`Ingest:EdgeBaseUrl`、`Ingest:Channel`、`EdgeProxy:TargetBaseUrl`、`Database:*`、`ConnectionStrings:*` |
 
 - **Edge 用設定頁存過的項目，一律到設定頁改。** 加密檔優先於設定檔，改後者不會生效。
 - **換角色要先停集區**，改檔名後綴，同時改掉或刪掉檔案裡的 `Deployment:Mode`，再啟動。兩者不一致會啟動失敗；
@@ -853,8 +907,8 @@ SQL Server 沒有這個問題，不需要對應的步驟。
 
 ### J3. 檢視端前加 nginx
 
-1. nginx 對外開放時，先確認它看得到真實來源：用手機行動網路開 `https://網域/healthz`（會回 403），再看 nginx 的
-   `access.log` 第一欄。是手機的公網 IP 才可以繼續；**是路由器的內網 IP 就不可啟用**，否則外網任何人都進得來。
+1. nginx 對外開放時，先確認它看得到真實來源：用手機行動網路開 `https://網域/healthz`（會回 403），再看 nginx 主機上
+   `C:\ms-nginx\logs\access-日期.log` 的第一欄。是手機的公網 IP 才可以繼續；**是路由器的內網 IP 就不可啟用**，否則外網任何人都進得來。
 2. 後端填 `ForwardedHeaders:KnownProxies`＝nginx 的 IP，**回收集區**。`Viewer:AllowedClientIps` 維持使用者的網段，
    **不要加 nginx 的 IP**。
 3. 填 `site.conf` [6]，打開 [8] 的 `viewer.conf` 那一行，重新載入。
@@ -870,8 +924,8 @@ SQL Server 沒有這個問題，不需要對應的步驟。
 
 1. 新路徑先開好，並設好允許清單：nginx 是 `site.conf` [5]，`EdgeProxy` 是 `EdgeProxy:AllowedClientIps`。
    填的是**直接連到它的那一層**的 IP：走 nginx 再到 `EdgeProxy` 時，前者填 Edge，後者填 nginx。
-2. 改 `Line:OutboundProxyBaseUrl`；要改回直連就清空。**設定檔裡有寫 `Line:OutboundVia` 時要一起改或刪掉**：
-   寫著 `Direct` 又填網址的話仍然是直連，測試照樣成功，等到防火牆收掉外網才會壞。
+2. 改 `Line:OutboundProxyBaseUrl`；要改回直連就清空。**設定檔裡有寫 `Line:OutboundVia` 時整行刪掉**
+   （留空字串會啟動失敗）：寫著 `Direct` 又填網址的話仍然是直連，測試照樣成功，等到防火牆收掉外網才會壞。
 3. 用設定頁做連線測試，再發一張圖片與一段影片，**並確認新路徑那台的 log 有收到請求**。
 4. 關掉舊路徑。
 

@@ -319,7 +319,7 @@ channel secret 不正確。重新從 **Basic settings** 分頁複製（不要複
 
 - 資料表由程式啟動時自動建立與升級，**三台拓撲只在 Core 開 `Database:AutoMigrate`、Viewer 設 false**；要手動更新時見 [DEPLOYMENT-GUIDE.md](DEPLOYMENT-GUIDE.md#資料表啟動時自動建立)
 - Webhook URL 改成正式網域，一個 channel **只能設定一個** webhook URL（開發與正式不能共用同一個 channel，建議各自建立 channel）
-- 檢視端的 IP 白名單：本專案預設的 **IIS in-process 託管不要開** `UseForwardedHeaders`——那個模式下中介層看到的已經是真實來源 IP，開了反而會去信任偽造得了的標頭。只有 IIS 前面又疊了獨立反向代理（nginx／雲端 LB）或改用 out-of-process 託管時才需要開，而且必須同時設定 `KnownProxies`／`KnownNetworks`，否則上游送來的 `X-Forwarded-For` 會被忽略，等於白開。詳見 README 的「IP 白名單」段
+- 檢視端的 IP 白名單：前面沒有代理時只要填 `Viewer:AllowedClientIps`。前面有 nginx 或其他反向代理時，另外把代理的 IP 填進 `ForwardedHeaders:KnownProxies`，**不要填進白名單**。詳見 [README](../README.md#ip-白名單沒有登入機制) 的「IP 白名單」段
 - 若啟用了應用層加密，每一台直連資料庫的主機（AllInOne／Core／Viewer）的 `Encryption:Key` 必須完全一致，見 [ENCRYPTION.md](ENCRYPTION.md)
 
 ---

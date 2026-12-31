@@ -28,7 +28,7 @@
     （preloadEnabled、暖機）作用在站台根目錄。開頭沒有斜線時會自動補上。
 
 .PARAMETER DataDirectory
-    只在你把 appsettings.Production.json 的 ConnectionStrings（Sqlite／Outbox）改指到
+    只在你要把 ConnectionStrings（Sqlite／Outbox）指到
     站台目錄以外的絕對路徑時才需要——例如 "C:\ProgramData\MessageService"。省略則跳過，
     預設的 Db\ 相對路徑（在站台目錄底下）由應用程式自己在第一次啟動時建立，不需要這一步。
     有給值的話，這裡會建立目錄並授與這個應用程式集區身分（IIS AppPool\<AppPoolName>）
@@ -221,8 +221,13 @@ if ($DataDirectory) {
     Set-Acl -Path $DataDirectory -AclObject $acl
 
     Write-Host "  已授與 '$identity' 完整控制權限" -ForegroundColor Green
-    Write-Host "  請記得把 appsettings.Production.json 的 ConnectionStrings（Sqlite／Outbox）" -ForegroundColor Yellow
-    Write-Host "  改指到這個目錄，例如 `"Data Source=$DataDirectory\messages.db`"" -ForegroundColor Yellow
+    # JSON 字串裡的反斜線要寫兩個，印出可以直接貼進設定檔的樣子
+    $jsonDirectory = $DataDirectory.TrimEnd('\').Replace('\', '\\')
+    Write-Host "  請在站台設定檔（appsettings.Production.<模式>.json）加上這個區段：" -ForegroundColor Yellow
+    Write-Host "  `"ConnectionStrings`": {" -ForegroundColor Yellow
+    Write-Host "    `"Sqlite`": `"Data Source=$jsonDirectory\\messages.db`"," -ForegroundColor Yellow
+    Write-Host "    `"Outbox`": `"Data Source=$jsonDirectory\\outbox.db`"" -ForegroundColor Yellow
+    Write-Host "  }" -ForegroundColor Yellow
 }
 
 Write-Host "完成。" -ForegroundColor Cyan

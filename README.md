@@ -80,51 +80,51 @@ StickerContentBackfillService（啟動時替既有貼圖訊息補出 Pending 內
 
 ### 設定
 
-| 設定鍵 | 說明 |
-|---|---|
-| `Deployment:Mode` | `AllInOne`（預設）／`Edge`／`Core`／`Viewer`／`EdgeProxy`（舊名 `Full`／`Line`／`Db` 相容）。站台目錄下有一份 `appsettings.<環境>.<模式>.json` 時模式改由檔名後綴決定（兩份或與本鍵不一致都擋啟動），見 [docs/DEPLOYMENT-GUIDE.md](docs/DEPLOYMENT-GUIDE.md) Part C |
-| `Database:Provider` | `Sqlite`／`SqlServer`，選填。未設定時依 `ConnectionStrings:SqlServer` 有沒有值推導，顯式設定永遠優先，見 [docs/DEPLOYMENT-MODES.md](docs/DEPLOYMENT-MODES.md) |
-| `Database:SqliteFallback` | `bool`，預設 `true`，僅 `Deployment:Mode=AllInOne` 有效。有效 provider 為 SqlServer 時，啟動時探測連線／schema 失敗就改用本機 SQLite 撐起服務；設 `false` 改成寧可啟動失敗 |
-| `ConnectionStrings:SqlServer` / `Sqlite` | 連線字串，`Sqlite` 預設 `Data Source=Db/messages.db`（相對路徑以 ContentRootPath 為基準，第一次啟動自動建立目錄） |
-| `ConnectionStrings:Outbox` | 本機 outbox 的 SQLite 檔，預設 `Data Source=Db/outbox.db` |
-| `Database:AutoMigrate` | 啟動時是否自動跑 `Database.Migrate()`，預設 `true` |
-| `Line:ChannelSecret` | 簽章驗證用。**勿進版控**，開發用 user-secrets、正式用站台目錄下不進版控的站台設定檔 |
-| `Line:ChannelAccessToken` | 內容下載與 profile API 用，同上 |
-| `Line:OutboundHere` | `bool?`，這台要不要對外呼叫 LINE API（未設定時依模式推導），見 [docs/DEPLOYMENT-MODES.md](docs/DEPLOYMENT-MODES.md) |
-| `Viewer:Enabled` | `bool?`，這台要不要開檢視端（未設定時依模式推導），三台拓撲用 |
-| `Viewer:AllowedClientIps` | 檢視端頁面／API 的 IP 白名單，空白名單視為全拒 |
-| `Ingest:BaseUrl` / `Ingest:ApiKey` | `Edge`／`Core` 拆機用，`AllInOne` 模式不需要 |
-| `Line:OutboundVia` | Edge 端對 LINE 的 outbound 走哪裡：`Direct`（預設，Edge 自己連 internet）／`EdgeProxy`（改經 EdgeProxy 出去，Edge 可以完全沒有對外網路）。設 `EdgeProxy` 時要一併設 `Line:OutboundProxyBaseUrl` |
-| `Line:OutboundProxyBaseUrl` | `OutboundVia=EdgeProxy` 時必填：EdgeProxy 主機的位址，結尾斜線可省略。設定頁的錯誤排查分頁也用它去拉 proxy 那台的錯誤 |
-| `EdgeProxy:AllowedClientIps` | EdgeProxy 上 `/line/*`（LINE outbound 轉發）與 `/proxy-admin/errors`（唯讀錯誤查詢，供 Edge 設定頁拉取；EdgeProxy 不持金鑰，只靠這份白名單保護）的來源白名單，填 Edge 的 IP。**空＝全擋**。webhook 轉發那條路由不吃這份白名單（LINE 來源 IP 不固定） |
-| `EdgeAdmin:AllowedClientIps` | Edge 設定頁 `/edge-admin`（設定／連線測試／錯誤排查三個分頁與連線測試端點）的來源白名單。**空＝全擋**，且**只讀 appsettings**——放進設定頁能改的地方等於設錯就自鎖 |
-| `WebhookSource:Mode` / `AllowedIps` | Edge 端 webhook 的來源限制：`Any`（預設，不限制）／`AllowlistOnly`（只接受清單內來源，用於「前面有 EdgeProxy」的拓撲）。可在設定頁改、即時生效 |
-| `EdgeProxy:TargetBaseUrl` | `Deployment:Mode=EdgeProxy` 必填：Edge 主機的位址（例 `http://192.0.2.10/MSLine`），結尾斜線可省略。見 [docs/DEPLOYMENT-MODES.md](docs/DEPLOYMENT-MODES.md) 的「EdgeProxy」 |
-| `EdgeProxy:TimeoutSeconds` | 轉發到 Edge 的逾時秒數（預設 10）。逾時回 502，由 LINE redelivery 重送 |
-| `Ingest:Channel` | Edge 端的通道方向：`Auto`（預設，推送優先、不通則由 Core 輪詢接手並定期探測）／`Push`／`Pull`，見 [docs/DEPLOYMENT-MODES.md](docs/DEPLOYMENT-MODES.md) 的「通道方向」 |
-| `Ingest:EdgeBaseUrl` | Core 端指向 Edge 的位址。**空（預設）＝永不輪詢**，行為與沒有這個功能時相同 |
-| `Ingest:PullIntervalSeconds` / `PullActivationSeconds` | 輪詢間隔與啟動門檻，預設 1／180 秒。門檻只看**推送**心跳，輪詢拉回的不算 |
-| `Ingest:PullFailureMaxBackoffSeconds` | 輪詢連續失敗時的退避上限（預設 60 秒），避免不通時每秒重試刷爆 log |
-| `Ingest:PullStagingMaxBytes` | 拉取方向下 Edge 端媒體暫存區的上限（預設 600MB），不得小於 `Ingest:MaxContentBytes`；滿了會拒收派工形成背壓，工作留在 Core 端下一輪重派 |
-| `Ingest:ChannelProbeIntervalMinutes` | `Auto` 下推送暫停後、outbox 轉送多久放行一次當保底探測（預設 60 分）。心跳每分鐘照打且成功即恢復推送，這個週期只在心跳也不通時才有意義 |
-| `Outbox:PollIntervalSeconds` / `BatchSize` | outbox 排空節奏，預設 5／50 |
-| `Outbox:BaseRetryDelaySeconds` / `MaxRetryDelaySeconds` | 指數退避（第 N 次失敗延遲 Base×2^(N-1)，封頂 Max），預設 5／300。暫時性失敗永遠重試、沒有死信門檻——只有 `PermanentIngestException`（如 ingest API 判定 payload 格式不合）第一次遇到就直接死信 |
-| `Retention:CleanupTimeOfDay` | 每日清除時間（本地時間，預設 03:00:00）。**保留天數本身不在這裡**，讀檢視端設定頁的 `ViewerSettings.RetentionDays`（預設 1095 天＝3 年），`RetentionCleanupService` 每次執行時讀 DB |
-| `ContentDownload:MaxRetries` | 下載重試次數（預設 3） |
-| `ContentDownload:RetryDelayMilliseconds` | 重試間隔基數，逐次遞增（預設 2000） |
-| `ContentDownload:TranscodingPollSeconds` / `TranscodingMaxPolls` | 影片/語音轉檔輪詢間隔與次數上限（預設 5 秒 × 24 次） |
-| `ContentDownload:MaxConcurrency` | 並行下載 worker 數（預設 3）——一支等轉檔的影片不會卡住排在後面的圖片/檔案 |
-| `ContentDownload:FailedRetryWindowDays` / `MaxFailedRetries` | Failed 內容只在訊息到達後這麼多天內（預設 7）、且累計失敗次數未達上限（預設 10）才會被重新撿回，避免 LINE 內容過期後每次重啟都無限重跑 |
-| `ContentDownload:RequeueIntervalMinutes` | 週期性重掃待下載內容的間隔（預設 15 分鐘，0 表示只在啟動時掃一次，上限 24 天）。撿回其他主機或回填服務補出的 Pending、仍可重試的 Failed，以及**租約已逾期**的 Downloading。重複入列由認領檢查擋掉，不會重複下載 |
-| `ContentDownload:ClaimLeaseMinutes` | 下載認領的租約分鐘數（預設 15）。認領時寫入 `MessageContents.ClaimedAt`／`ClaimedBy`（`ClaimedBy` 是**下載端站台**的身分：機器名＋站台目錄雜湊前 8 碼，同一站台跨行程重啟後不變，同機不同站台則不同；Edge 透過 ingest API 的 `ownerId` 參數帶給 Core），只有租約為空或已逾期的 Downloading 才會被回收改回 Pending——別台主機正在下載中的不會被誤收，卡住的下載也不必等重啟。**啟動掃描**額外回收掛在自己這個站台身分名下、且認領時間早於本行程啟動時刻的認領（那一定是上次行程留下的孤兒；同站台兄弟行程正在進行的下載必定晚於，不會被誤收），所以崩潰重啟不必等滿租約。完成／失敗時也會確認認領未被接手才寫結果，被接手後本站台的寫入結果會被放棄並記 Warning |
-| `ContentDownload:MaxPendingIdsPerScan` | 單輪掃描最多撈多少待處理內容（預設 5000，Id 小的先處理），其餘留給下一輪。沒有上限時大量積壓會整包進記憶體，SQL Server 端還會撞上 2100 個查詢參數的硬限制。撞到上限時記一筆 log：有週期重掃時是 Information，`RequeueIntervalMinutes` 設 0 時沒有下一輪可等，改記 Warning |
-| `Database:SqliteBusyTimeoutMs` | SQLite 寫鎖被別的行程佔用時最多等這麼久（預設 30000 毫秒）。WAL 只讓讀寫不互相阻塞，寫／寫仍是全庫互斥 |
-| `ProfileCache:RefreshAfter` | 群組/成員名稱快取的過期時間（預設 7 天） |
-| `ProfileCache:FailureRetryAfter` | LINE profile API 連續失敗時的**最長**程序內冷卻時間（預設 10 分鐘）。暫時性失敗走漸進退避 10 秒 → 30 秒 → 2 分鐘 → 這個值，成功即歸零；前三檔到期由服務自己把任務重新入列，不必等下一則訊息。HTTP 404（bot 被踢出群組、成員退群）直接用這個最長值且不計入連續失敗次數。只套用在打 LINE 的失敗；查快取狀態的**內部通道**（Edge 打 Core）失敗固定冷卻 30 秒，錯誤訊息標的是內部通道的目標 |
-| `ProfileCache:BackfillIntervalMinutes` | 背景補刷掃描的間隔（預設 15 分鐘，0 表示只在啟動時掃一次）。挑出已過期、或有來源網址但圖檔尚未成功下載的群組／成員丟回刷新佇列，補上「安靜的群組不會被新訊息觸發刷新」的缺口；只挑側欄看得見的群組，群組最多佔一半名額、其餘給成員。只在 `Line:OutboundHere=true` 的主機上跑，拓撲差異見 [docs/DEPLOYMENT-MODES.md](docs/DEPLOYMENT-MODES.md) |
-| `ProfileCache:BackfillMaxPerScan` | 單輪掃描最多入列的候選筆數（群組與成員合計，預設 50；0 或負數＝停用補刷） |
-| `ProfileCache:MaxConcurrency` | 同時處理幾筆名稱／頭貼刷新工作（預設 3，夾在 1～10；LINE API 有限流，不宜調高）。bot 剛加入群組時「群組＋每位發言成員」會同時湧入佇列，並行處理讓第一批人的名字不必排隊等前面全部打完 |
-| `Encryption:Enabled` / `Key` / `SearchWindowDays` | 應用層欄位加密開關與金鑰，見 [docs/ENCRYPTION.md](docs/ENCRYPTION.md)。所有直連資料庫的主機 `Key` 必須完全一致 |
+設定寫在各主機的站台設定檔，`deploy/` 有五種角色的樣板，填好樣板裡的值就能啟動。這裡只列**一定要填**，以及
+**加了某一層才要填**的設定；其他都有預設值，見 [docs/SETTINGS.md](docs/SETTINGS.md)。
+
+**每種架構都要**
+
+| 設定鍵 | 填在哪台 | 填什麼 |
+|---|---|---|
+| `Line:ChannelSecret` | 收 webhook 的主機（AllInOne／Edge） | 驗證 webhook 簽章的金鑰。**勿進版控** |
+| `Line:ChannelAccessToken` | 對外呼叫 LINE 的主機（AllInOne／Edge） | 下載媒體、查名稱與頭貼用的 token。**勿進版控** |
+| `Viewer:AllowedClientIps` | 提供檢視端的主機（AllInOne／Core／Viewer） | 可以開檢視端的 IP 或網段。空清單＝全部拒絕 |
+
+**拆成 Edge＋Core**
+
+| 設定鍵 | 填在哪台 | 填什麼 |
+|---|---|---|
+| `Ingest:ApiKey` | Edge 與 Core | 自訂的共用密鑰，兩台要逐字相同 |
+| `Ingest:BaseUrl` | Edge | Core 的位址 |
+| `Ingest:AllowedClientIps` | Core；Core 主動輪詢時 Edge 也要 | 對方主機的 IP。空清單＝全部拒絕 |
+| `Ingest:EdgeBaseUrl` | Core，只有 Edge 連不到 Core 時 | Edge 的位址，由 Core 主動去取。空白＝永不輪詢 |
+| `Deployment:Mode` | Edge（樣板已填好） | 這台的角色。設定檔名有 `.<模式>` 後綴時以檔名為準，兩者不一致會啟動失敗 |
+
+**加上獨立的 Viewer，或改用 SQL Server**
+
+| 設定鍵 | 填在哪台 | 填什麼 |
+|---|---|---|
+| `ConnectionStrings:SqlServer` | 所有直連資料庫的主機 | SQL Server 連線字串。填了就用 SQL Server，沒填用本機 SQLite |
+| `Database:Provider` | Viewer（樣板已填好） | `SqlServer`，漏填連線字串時會擋下來。其他主機不用寫，會依連線字串判斷 |
+| `Database:AutoMigrate` | Viewer（樣板已填好） | `false`，資料表只由一台負責升級。其他主機預設 `true` |
+| `Database:SqliteFallback` | AllInOne，有搭配 Viewer 時 | `false`。預設 `true` 時，啟動時連不上 SQL Server 會改用本機 SQLite，直到下次重啟，Viewer 看不到那段期間的訊息 |
+
+**前面加一層代理**
+
+| 設定鍵 | 填在哪台 | 填什麼 |
+|---|---|---|
+| `EdgeProxy:TargetBaseUrl` | EdgeProxy | 收 webhook 那台的位址 |
+| `Line:OutboundProxyBaseUrl` | 收 webhook 的主機，要經代理連 LINE 時 | nginx 或 EdgeProxy 的位址，填了就走代理 |
+| `EdgeProxy:AllowedClientIps` | EdgeProxy，對外連 LINE 也經過它時 | 直接連到它的那台的 IP。空清單＝全部拒絕 |
+| `ForwardedHeaders:KnownProxies` | 檢視端前面有 nginx 時的後端 | nginx 的 IP，填了就會採信它送來的來源位址。**白名單不要填 nginx 的 IP**，那等於對所有人開放 |
+
+**加密儲存**（見 [docs/ENCRYPTION.md](docs/ENCRYPTION.md)）
+
+| 設定鍵 | 填在哪台 | 填什麼 |
+|---|---|---|
+| `Encryption:Enabled` | 所有直連資料庫的主機 | `true` |
+| `Encryption:Key` | 所有直連資料庫的主機 | 每台都要相同。遺失就永遠讀不回已加密的內容 |
 
 開發環境設定機密（在 `MessageService.Web/` 目錄下）：
 
@@ -253,40 +253,32 @@ dotnet user-secrets set "Line:ChannelAccessToken" "<你的 access token>"
 
 ### IP 白名單（沒有登入機制）
 
-`IpAllowlistMiddleware` 掛在管線最前面，擋下所有請求（`/api/line`、`/api/ingest`、`/healthz` 各有自己的處理，見該中介層的掛載條件）。**空白名單視為全拒**（寧嚴勿鬆）。
+檢視端啟用時，`IpAllowlistMiddleware` 擋下白名單以外的請求（`/api/line`、`/api/ingest`、`/api/edge`、`/healthz` 除外，各有自己的處理）。**空白名單視為全拒**（寧嚴勿鬆）。
 
 ```jsonc
-// appsettings.json
+// 站台設定檔 appsettings.Production.<模式>.json；檔案裡已有的區段就改裡面的值，不要再貼一份
 "Viewer": {
   "AllowedClientIps": [ "127.0.0.1", "::1", "10.1.0.0/24" ]  // 支援單一 IP 與 CIDR 網段
 },
-"UseForwardedHeaders": false,  // 部署在反向代理（IIS/nginx）後面時才需要開啟
 "ForwardedHeaders": {
-  "KnownProxies": [ "10.0.0.5" ],       // 反向代理本身的 IP（單一位址）
-  "KnownNetworks": [ "10.0.0.0/24" ]    // 或反向代理所在的網段（CIDR，主機位元須全為 0）
+  "KnownProxies": [ "10.0.0.5" ]  // 前面有反向代理時才填，填代理本身的 IP
 }
 ```
 
-放行與拒絕的來源 IP 都會記 NLog。若部署在反向代理後面卻沒開 `UseForwardedHeaders`，中介層看到的會是代理的 IP 而非真實來源，白名單會失效——這是最容易忘記的坑。
+被拒絕的請求會記下來源 IP。用瀏覽器開檢視端被擋下時，頁面會顯示來源 IP 與該改哪個設定。
 
-**部署預設值**：檢視端預設部署在 **IIS in-process 託管模式**，此模式下 ASP.NET Core Module 直接跑在 IIS 工作處理序內、沒有經過 Kestrel 反向代理這一層，`Connection.RemoteIpAddress` 拿到的就是真實來源 IP，**不需要開 `UseForwardedHeaders`**（也不應該開，開了反而會信任錯誤的標頭來源）。
+**前面沒有代理**（IIS in-process，預設的部署方式）：看到的就是真實來源 IP，`ForwardedHeaders` 不用填。
 
-只有在 IIS 前面又疊了一層獨立反向代理（例如 nginx、雲端負載平衡器，或改用 out-of-process 託管模式）時才需要開 `UseForwardedHeaders`；此時**務必同時設定 `ForwardedHeaders:KnownProxies` 或 `ForwardedHeaders:KnownNetworks` 其中一項**——ASP.NET Core 預設只信任 loopback，不設定的話中介層會直接忽略上游代理送來的 `X-Forwarded-For`，等同白開關（開啟卻兩者皆空時啟動會記一則警告提醒這件事）。`KnownProxies` 填反向代理本身的單一 IP；`KnownNetworks` 填反向代理所在的 CIDR 網段（跟 `Viewer:AllowedClientIps` 一樣要求主機位元全為 0，解析失敗會直接擋啟動）。
+**前面有 nginx 或其他反向代理**：後端直接看到的是代理的 IP，要把代理的 IP 填進 `ForwardedHeaders:KnownProxies`
+（或以網段填 `ForwardedHeaders:KnownNetworks`），填了就會採信它送來的來源位址。
+
+- **不要把代理的 IP 填進 `Viewer:AllowedClientIps`**，那等於對所有人開放。
+- 漏填或填錯時，log 每小時記一則 Warning，被擋下的頁面也會提示檢查 `ForwardedHeaders:KnownProxies`。
+- 格式寫錯會直接啟動失敗，訊息含錯誤的那一筆。
 
 ### 資料庫存取
 
 `MessageDbContext` 不設全域 `NoTracking`：查詢型端點（對話、群組、遮蔽規則載入）各自在查詢上加 `.AsNoTracking()`，設定的「讀取實體→改屬性→存檔」寫入流程才能正常被 change tracker 偵測到——若改回全域 `NoTracking`，`UpdateKeyword`/`UpsertAlias` 這類更新會靜默失敗（改了值但沒真的寫進 DB）。
-
-### 設定
-
-| 設定鍵 | 說明 |
-|---|---|
-| `Database:Provider` / `ConnectionStrings:*` | 與其他直連資料庫的主機指向同一顆資料庫 |
-| `Viewer:AllowedClientIps` | IP 白名單，見上 |
-| `UseForwardedHeaders` / `ForwardedHeaders:KnownProxies` / `KnownNetworks` | 反向代理後方時開啟並設定其中一項；IIS in-process（預設部署方式）不要開，見上 |
-| `Encryption:Enabled` / `Key` / `SearchWindowDays` | **所有直連資料庫的主機必須完全一致**，否則訊息會顯示成 `ENC2:` 密文、媒體一律回 404，見 [docs/ENCRYPTION.md](docs/ENCRYPTION.md) |
-| `Heartbeat:Enabled` / `IntervalSeconds` / `OutboxBacklogAlertMinutes` | 所有部署模式都跑的存活回報，供設定頁「主機狀態」區塊顯示；`Enabled` 預設 `true`，只有測試主機會關掉；`IntervalSeconds` 預設 60，**所有主機要設成一致**（狀態燈的 Online/Delayed/Offline 門檻是以檢視端這台的設定為基準判斷，見 `SettingsController.ComputeStatus`）；`OutboxBacklogAlertMinutes`（預設 30）是 outbox 最舊未死信項目滯留幾分鐘就記一則 Error |
-| `Monitoring:MessageSilenceWarnHours` | 設定頁「主機狀態」的訊息流靜默告警門檻（小時，預設 `0`）。該區塊一律顯示「最後收到訊息」的時刻（取自 `Groups.LastMessageAt` 的最大值）；**設 0 表示只顯示、永不告警**，超過門檻才標示警示。多久沒訊息算異常取決於各群組的活躍度，所以預設不猜。這條訊號補的是「轉發鏈中斷時心跳全綠、outbox 積壓是 0，畫面看不出訊息正在流失」的盲區——與各主機的 outbox 積壓交叉即可判斷斷點在收 webhook 那台的上游還是 Edge→Core |
 
 ---
 
@@ -319,7 +311,7 @@ dotnet user-secrets set "Line:ChannelAccessToken" "<你的 access token>"
 | DownloadStatus | nvarchar(20) | Pending / Downloading / Completed / Failed |
 | CompletedAt | datetimeoffset, null | 下載完成時間 |
 | ClaimedAt | datetimeoffset, null | 下載認領時間，租約逾期判斷用（`ContentDownload:ClaimLeaseMinutes`） |
-| ClaimedBy | nvarchar(128), null | 認領的下載端站台身分（機器名＋站台目錄雜湊前 8 碼；舊版 Edge 沒帶時為 `legacy-edge`）；完成／失敗寫回時校驗認領未被接手；啟動時回收自己名下、認領時間早於本行程啟動時刻的孤兒（詳見設定表 `ContentDownload:ClaimLeaseMinutes`） |
+| ClaimedBy | nvarchar(128), null | 認領的下載端站台身分（機器名＋站台目錄雜湊前 8 碼；舊版 Edge 沒帶時為 `legacy-edge`）；完成／失敗寫回時校驗認領未被接手；啟動時回收自己名下、認領時間早於本行程啟動時刻的孤兒（租約長度是 `ContentDownload:ClaimLeaseMinutes`） |
 | FailedAttempts | int | 累計下載失敗次數，`ContentDownload:MaxFailedRetries` 用它判斷是否放棄重試 |
 | LastAttemptAt | datetimeoffset, null | 最後一次嘗試下載的時間 |
 

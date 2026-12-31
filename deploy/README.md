@@ -18,9 +18,8 @@
 | `appsettings.Production.EdgeProxy.json` | Edge 沒有合法 HTTPS 憑證時 | 借用既有憑證的對外伺服器，只把 webhook 原封轉發給 Edge（見 `docs/DEPLOYMENT-GUIDE.md` 的 Part E1c） |
 
 複製樣板時**檔名原樣保留**：啟動時依 `appsettings.Production.<模式>.json` 的後綴判別角色，
-站台目錄下只能有一份。填機密的完整步驟（含三台拓撲時 Core 端要加的 `Viewer:Enabled=false`
-override）與後綴／`Deployment:Mode` 的共存規則見 `docs/DEPLOYMENT-GUIDE.md` 的 Part C，
-這裡不重複寫一份——兩處各寫一份日後會失同步。
+站台目錄下只能有一份。樣板只留要填的值與防呆用的鍵，填好就能啟動；要填什麼、後綴與
+`Deployment:Mode` 的規則見 `docs/DEPLOYMENT-GUIDE.md` 的 Part C，其他設定見 `docs/SETTINGS.md`。
 
 這些檔案帶 `//` 註解是刻意的——.NET 的設定載入器（`JsonCommentHandling.Skip`）支援帶註解的
 JSON，不是格式錯誤。編輯器或 JSON 驗證工具可能會標紅，請忽略，不要「順手清乾淨」。

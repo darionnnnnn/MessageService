@@ -25,6 +25,9 @@ Core 與 Viewer 兩台都要設同一把金鑰；Edge 從不直連資料庫，�
 }
 ```
 
+設定檔裡已經有 `Encryption` 區段時改裡面的值，不要再貼一份，見
+[DEPLOYMENT-GUIDE.md](DEPLOYMENT-GUIDE.md#加上樣板沒有的設定)。
+
 產生金鑰（PowerShell）：
 
 ```powershell
