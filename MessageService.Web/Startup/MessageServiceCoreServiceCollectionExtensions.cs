@@ -56,6 +56,16 @@ public static class MessageServiceCoreServiceCollectionExtensions
         builder.Services.AddSwaggerGen();
 
         builder.Services.Configure<LineOptions>(builder.Configuration.GetSection(LineOptions.SectionName));
+        // 只填代理網址就走代理。要看原始值：屬性預設值是 Direct，綁定後分不出「沒寫」與「明寫 Direct」
+        builder.Services.PostConfigure<LineOptions>(options =>
+        {
+            if (capabilities.OutboundHere
+                && string.IsNullOrWhiteSpace(builder.Configuration["Line:OutboundVia"])
+                && !string.IsNullOrWhiteSpace(options.OutboundProxyBaseUrl))
+            {
+                options.OutboundVia = LineOutboundVia.EdgeProxy;
+            }
+        });
         builder.Services.Configure<RetentionOptions>(builder.Configuration.GetSection(RetentionOptions.SectionName));
         builder.Services.Configure<ContentDownloadOptions>(builder.Configuration.GetSection(ContentDownloadOptions.SectionName));
         builder.Services.Configure<ProfileCacheOptions>(builder.Configuration.GetSection(ProfileCacheOptions.SectionName));

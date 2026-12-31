@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using MessageService.Options;
 using MessageService.Outbox;
 using MessageService.Tests.TestSupport;
 using MessageService.Web.Configuration;
@@ -11,6 +12,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Xunit;
 
 namespace MessageService.Web.Tests.Configuration;
@@ -1219,5 +1221,38 @@ public class EdgeAdminEndpointsTests : IDisposable
 
         Assert.True(response.StatusCode is HttpStatusCode.Redirect or HttpStatusCode.SeeOther);
         Assert.Equal("/edge-admin?saved=true", response.Headers.Location?.ToString());
+    }
+
+    [Fact]
+    public async Task EdgeAdmin_Get_WhenOnlyProxyUrlSet_DoesNotSayNotUsingEdgeProxy()
+    {
+        using var factory = CreateEdgeFactory(builder =>
+        {
+            builder.UseSetting("Line:OutboundHere", "true");
+            builder.UseSetting("Line:OutboundProxyBaseUrl", "http://192.0.2.10/MSLine");
+            builder.ConfigureServices(services =>
+                services.AddHttpClient("edge-proxy-errors")
+                    .ConfigurePrimaryHttpMessageHandler(() => new FakeHttpMessageHandler(_ =>
+                        new HttpResponseMessage(HttpStatusCode.InternalServerError))));
+        });
+        using var client = factory.CreateClient();
+
+        var html = await (await client.GetAsync("/edge-admin")).Content.ReadAsStringAsync();
+
+        Assert.DoesNotContain("本主機未使用 EdgeProxy", html);
+        Assert.Contains("無法連上 EdgeProxy", html);
+    }
+
+    [Fact]
+    public void ProxyUrlSavedToEncryptedSettings_HotReloadInfersEdgeProxy()
+    {
+        using var factory = CreateEdgeFactory(builder => builder.UseSetting("Line:OutboundHere", "true"));
+        var monitor = factory.Services.GetRequiredService<IOptionsMonitor<LineOptions>>();
+        Assert.Equal(LineOutboundVia.Direct, monitor.CurrentValue.OutboundVia);
+
+        factory.Services.GetRequiredService<EdgeSettingsStore>().Save(
+            new Dictionary<string, string?> { ["Line:OutboundProxyBaseUrl"] = "http://192.0.2.10/MSLine" });
+
+        Assert.Equal(LineOutboundVia.EdgeProxy, monitor.CurrentValue.OutboundVia);
     }
 }

@@ -21,7 +21,7 @@ public class HeartbeatService(
     private readonly HeartbeatOptions _options = options.Value;
     private readonly string _targetDescription = string.IsNullOrWhiteSpace(ingestOptions.Value.BaseUrl)
         ? "本機資料庫"
-        : new Uri(HttpBaseAddress.Create(ingestOptions.Value.BaseUrl), "api/ingest/heartbeat").ToString();
+        : HttpBaseAddress.ForDisplay(ingestOptions.Value.BaseUrl, "api/ingest/heartbeat");
 
     private readonly FailureLogThrottle _throttle = new(timeProvider);
 

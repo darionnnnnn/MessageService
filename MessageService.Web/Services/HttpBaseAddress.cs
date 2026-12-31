@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using MessageService.Options;
 
 namespace MessageService.Services;
@@ -24,6 +25,25 @@ public static class HttpBaseAddress
 
         return directHost;
     }
+
+    /// <summary>值是 http/https 絕對位址才回傳 true，<paramref name="uri"/> 與 <see cref="Create"/> 的結果相同。</summary>
+    public static bool TryCreateHttp(string baseUrl, [NotNullWhen(true)] out Uri? uri)
+    {
+        uri = Uri.TryCreate(baseUrl.Trim(), UriKind.Absolute, out var parsed)
+            && (parsed.Scheme == Uri.UriSchemeHttp || parsed.Scheme == Uri.UriSchemeHttps)
+                ? Create(baseUrl)
+                : null;
+        return uri is not null;
+    }
+
+    /// <summary>只供 log 顯示：解析不了就原樣印出。用不到這個網址的角色也會建立持有它的服務，
+    /// 寫錯不能讓啟動失敗。</summary>
+    public static string ForDisplay(string baseUrl, string relativePath) =>
+        TryCreateHttp(baseUrl, out var uri) ? new Uri(uri, relativePath).ToString() : baseUrl;
+
+    /// <inheritdoc cref="ForDisplay"/>
+    public static string HostForDisplay(string baseUrl) =>
+        TryCreateHttp(baseUrl, out var uri) ? uri.Host : baseUrl;
 
     public static Uri Create(string baseUrl)
     {

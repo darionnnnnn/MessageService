@@ -1,3 +1,4 @@
+using MessageService.Data.Crypto;
 using MessageService.Options;
 using MessageService.Services;
 using Microsoft.Extensions.Logging;
@@ -54,6 +55,7 @@ public class DeploymentValidatorTests
             viewer ?? new ViewerOptions(),
             ingest ?? new IngestOptions(),
             edgeProxy ?? new EdgeProxyOptions(),
+            new EncryptionOptions(),
             NullLogger.Instance);
 
     [Fact]
@@ -228,6 +230,7 @@ public class DeploymentValidatorTests
             new ViewerOptions(),
             new IngestOptions { ApiKey = "key" },
             new EdgeProxyOptions(),
+            new EncryptionOptions(),
             logger);
 
         Assert.Contains(logger.Warnings, w => w.Contains("重複下載"));
@@ -245,6 +248,7 @@ public class DeploymentValidatorTests
             new ViewerOptions(),
             new IngestOptions { BaseUrl = "https://core-host", ApiKey = "key" },
             new EdgeProxyOptions(),
+            new EncryptionOptions(),
             logger);
 
         Assert.DoesNotContain(logger.Warnings, w => w.Contains("重複下載"));
@@ -261,6 +265,7 @@ public class DeploymentValidatorTests
             new ViewerOptions(),
             new IngestOptions { BaseUrl = "https://core-host", ApiKey = "key" },
             new EdgeProxyOptions(),
+            new EncryptionOptions(),
             logger);
 
         Assert.Contains(logger.Infos, i => i.Contains("此主機不做 LINE outbound"));
@@ -354,6 +359,7 @@ public class DeploymentValidatorTests
             new ViewerOptions { AllowedClientIps = [] },
             new IngestOptions(),
             new EdgeProxyOptions(),
+            new EncryptionOptions(),
             logger);
 
         Assert.Contains(logger.Warnings, w => w.Contains("AllowedClientIps"));
@@ -370,6 +376,7 @@ public class DeploymentValidatorTests
             new ViewerOptions { AllowedClientIps = ["10.0.0.0/24"] },
             new IngestOptions(),
             new EdgeProxyOptions(),
+            new EncryptionOptions(),
             logger);
 
         Assert.DoesNotContain(logger.Warnings, w => w.Contains("AllowedClientIps"));
@@ -395,6 +402,7 @@ public class DeploymentValidatorTests
             new ViewerOptions { AllowedClientIps = ["10.0.0.0/24"] },
             new IngestOptions(),
             new EdgeProxyOptions(),
+            new EncryptionOptions(),
             logger,
             Db(configuredProvider: "Sqlite", effectiveProvider: "Sqlite", wasInferred: false,
                 hasSqlServerConnectionString: true));
@@ -413,6 +421,7 @@ public class DeploymentValidatorTests
             new ViewerOptions { AllowedClientIps = ["10.0.0.0/24"] },
             new IngestOptions(),
             new EdgeProxyOptions(),
+            new EncryptionOptions(),
             logger,
             Db(configuredProvider: "Sqlite", effectiveProvider: "Sqlite", wasInferred: false));
 
@@ -430,6 +439,7 @@ public class DeploymentValidatorTests
             new ViewerOptions { AllowedClientIps = ["10.0.0.0/24"] },
             new IngestOptions(),
             new EdgeProxyOptions(),
+            new EncryptionOptions(),
             logger,
             Db(configuredProvider: "SqlServer", effectiveProvider: "SqlServer", wasInferred: false,
                 hasSqlServerConnectionString: true));
@@ -450,6 +460,7 @@ public class DeploymentValidatorTests
             new ViewerOptions { AllowedClientIps = ["10.0.0.0/24"] },
             new IngestOptions(),
             new EdgeProxyOptions(),
+            new EncryptionOptions(),
             logger,
             Db(configuredProvider: null, effectiveProvider: "SqlServer", wasInferred: true,
                 hasSqlServerConnectionString: true));
@@ -467,6 +478,7 @@ public class DeploymentValidatorTests
                 new ViewerOptions { AllowedClientIps = ["10.0.0.0/24"] },
                 new IngestOptions(),
                 new EdgeProxyOptions(),
+                new EncryptionOptions(),
                 NullLogger.Instance,
                 Db(configuredProvider: "SqlServer", effectiveProvider: "SqlServer", wasInferred: false,
                     hasSqlServerConnectionString: false)));
@@ -490,7 +502,7 @@ public class DeploymentValidatorTests
 
         DeploymentValidator.Validate(
             new DeploymentOptions { Mode = mode }, line, new ViewerOptions(), ingest,
-            new EdgeProxyOptions(), logger,
+            new EdgeProxyOptions(), new EncryptionOptions(), logger,
             Db(sqliteFallbackConfigured: true));
 
         Assert.Contains(logger.Warnings, w => w.Contains("SqliteFallback"));
@@ -507,6 +519,7 @@ public class DeploymentValidatorTests
             new ViewerOptions { AllowedClientIps = ["10.0.0.0/24"] },
             new IngestOptions(),
             new EdgeProxyOptions(),
+            new EncryptionOptions(),
             logger,
             Db(sqliteFallbackConfigured: true));
 
@@ -524,6 +537,7 @@ public class DeploymentValidatorTests
             new ViewerOptions { AllowedClientIps = ["10.0.0.0/24"] },
             new IngestOptions(),
             new EdgeProxyOptions(),
+            new EncryptionOptions(),
             logger,
             Db(configuredProvider: "SqlServer", effectiveProvider: "Sqlite", wasInferred: false,
                 hasSqlServerConnectionString: true, sqliteFallbackTriggered: true,
@@ -543,6 +557,7 @@ public class DeploymentValidatorTests
             new ViewerOptions { AllowedClientIps = ["10.0.0.0/24"] },
             new IngestOptions(),
             new EdgeProxyOptions(),
+            new EncryptionOptions(),
             logger,
             Db(configuredProvider: "SqlServer", effectiveProvider: "SqlServer", wasInferred: false,
                 hasSqlServerConnectionString: true));
@@ -597,6 +612,7 @@ public class DeploymentValidatorTests
             new ViewerOptions { Enabled = true },
             new IngestOptions { BaseUrl = "https://core-host", ApiKey = "key", EdgeBaseUrl = "https://edge-host" },
             new EdgeProxyOptions { TargetBaseUrl = "http://192.0.2.10/MSLine" },
+            new EncryptionOptions(),
             logger);
 
         Assert.Contains(logger.Warnings, w => w.Contains("EdgeProxy 只做轉發"));
@@ -613,6 +629,7 @@ public class DeploymentValidatorTests
             new ViewerOptions { Enabled = null },
             new IngestOptions { BaseUrl = null, ApiKey = null, EdgeBaseUrl = null },
             new EdgeProxyOptions { TargetBaseUrl = "http://192.0.2.10/MSLine" },
+            new EncryptionOptions(),
             logger);
 
         Assert.DoesNotContain(logger.Warnings, w => w.Contains("EdgeProxy 只做轉發"));
@@ -630,6 +647,7 @@ public class DeploymentValidatorTests
             new ViewerOptions(),
             new IngestOptions(),
             new EdgeProxyOptions { TargetBaseUrl = "http://192.0.2.10/MSLine" },
+            new EncryptionOptions(),
             logger,
             DatabaseStartupDecision.Default with { HasSqlServerConnectionString = true });
 
@@ -651,6 +669,7 @@ public class DeploymentValidatorTests
             new ViewerOptions { Enabled = true },
             new IngestOptions { BaseUrl = "https://core-host", ApiKey = "", EdgeBaseUrl = "https://edge-host" },
             new EdgeProxyOptions { TargetBaseUrl = "http://192.0.2.10/MSLine" },
+            new EncryptionOptions(),
             logger,
             DatabaseStartupDecision.Default with
             {
@@ -742,8 +761,225 @@ public class DeploymentValidatorTests
             new ViewerOptions(),
             new IngestOptions { ApiKey = "key" },
             new EdgeProxyOptions(),
+            new EncryptionOptions(),
             logger);
 
         Assert.Contains(logger.Warnings, w => w.Contains("Line:OutboundVia=EdgeProxy 只在對外打 LINE API 的模式"));
+    }
+
+    // ---- C4：一次講完、網址格式、新增警告 ----
+
+    private static CapturingLogger ValidateWithLog(
+        DeploymentMode mode, LineOptions? line = null, IngestOptions? ingest = null,
+        EncryptionOptions? encryption = null)
+    {
+        var logger = new CapturingLogger();
+        DeploymentValidator.Validate(
+            new DeploymentOptions { Mode = mode },
+            line ?? Line(),
+            new ViewerOptions { AllowedClientIps = ["192.0.2.1"] },
+            ingest ?? new IngestOptions(),
+            new EdgeProxyOptions(),
+            encryption ?? new EncryptionOptions(),
+            logger);
+        return logger;
+    }
+
+    [Fact]
+    public void AllInOne_AllEmpty_ReportsEveryMissingKeyAtOnce()
+    {
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            Validate(DeploymentMode.AllInOne, new LineOptions()));
+
+        Assert.Contains("Line:ChannelSecret", ex.Message);
+        Assert.Contains("Line:ChannelAccessToken", ex.Message);
+    }
+
+    [Theory]
+    [InlineData(DeploymentMode.Edge, "須與 Core 端相同")]
+    [InlineData(DeploymentMode.Core, "須與 Edge 端相同")]
+    public void MissingApiKey_SaysWhichHostItMustMatch(DeploymentMode mode, string expected)
+    {
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            Validate(mode, ingest: new IngestOptions { BaseUrl = "https://core-host" }));
+
+        Assert.Contains("Ingest:ApiKey", ex.Message);
+        Assert.Contains(expected, ex.Message);
+    }
+
+    [Theory]
+    [InlineData("192.0.2.10/x")]
+    [InlineData("ftp://core-host/")]
+    public void Edge_MalformedIngestBaseUrl_ThrowsWithKeyName(string url)
+    {
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            Validate(DeploymentMode.Edge, ingest: new IngestOptions { BaseUrl = url, ApiKey = "key" }));
+
+        Assert.Contains("Ingest:BaseUrl", ex.Message);
+    }
+
+    [Theory]
+    [InlineData(DeploymentMode.AllInOne)]
+    [InlineData(DeploymentMode.Core)]
+    [InlineData(DeploymentMode.Viewer)]
+    public void WithDatabase_MalformedEdgeBaseUrl_ThrowsWithKeyName(DeploymentMode mode)
+    {
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            Validate(mode, ingest: new IngestOptions { EdgeBaseUrl = "192.0.2.10/x", ApiKey = "key" }));
+
+        Assert.Contains("Ingest:EdgeBaseUrl", ex.Message);
+    }
+
+    [Theory]
+    [InlineData(DeploymentMode.Core, "Ingest:BaseUrl")]
+    [InlineData(DeploymentMode.Viewer, "Ingest:BaseUrl")]
+    [InlineData(DeploymentMode.Edge, "Ingest:EdgeBaseUrl")]
+    public void UnusedMalformedUrl_OnlyWarns(DeploymentMode mode, string key)
+    {
+        var ingest = new IngestOptions { ApiKey = "key" };
+        if (key == "Ingest:BaseUrl")
+        {
+            ingest.BaseUrl = "192.0.2.10/x";
+        }
+        else
+        {
+            ingest.BaseUrl = "https://core-host";
+            ingest.EdgeBaseUrl = "192.0.2.10/x";
+        }
+
+        var logger = ValidateWithLog(mode, ingest: ingest);
+
+        Assert.Single(logger.Warnings, w => w.Contains(key + "（192.0.2.10/x）"));
+    }
+
+    [Fact]
+    public void Edge_Pull_MalformedIngestBaseUrl_OnlyWarns()
+    {
+        var logger = ValidateWithLog(DeploymentMode.Edge, ingest: new IngestOptions
+        {
+            Channel = IngestChannel.Pull, ApiKey = "key", BaseUrl = "192.0.2.10/x",
+            AllowedClientIps = ["192.0.2.2"],
+        });
+
+        Assert.Single(logger.Warnings, w => w.Contains("Ingest:BaseUrl（192.0.2.10/x）"));
+    }
+
+    [Theory]
+    [InlineData(IngestChannel.Pull, "", true)]
+    [InlineData(IngestChannel.Pull, "192.0.2.2", false)]
+    [InlineData(IngestChannel.Auto, "", false)]
+    public void Edge_Pull_EmptyAllowlist_Warns(IngestChannel channel, string ip, bool expected)
+    {
+        var logger = ValidateWithLog(DeploymentMode.Edge, ingest: new IngestOptions
+        {
+            Channel = channel, ApiKey = "key", BaseUrl = "https://core-host", AllowedClientIps = [ip],
+        });
+
+        Assert.Equal(expected, logger.Warnings.Any(w => w.Contains("Ingest:AllowedClientIps")));
+    }
+
+    [Theory]
+    [InlineData("https://core-host", true)]
+    [InlineData("", false)]
+    public void AllInOne_WithIngestBaseUrl_Warns(string url, bool expected)
+    {
+        var logger = ValidateWithLog(DeploymentMode.AllInOne, ingest: new IngestOptions { BaseUrl = url });
+
+        Assert.Equal(expected, logger.Warnings.Any(w => w.Contains("Ingest:BaseUrl")));
+    }
+
+    [Theory]
+    [InlineData("some-key", false, true)]
+    [InlineData("some-key", true, false)]
+    [InlineData("", false, false)]
+    public void EncryptionKeyWithoutEnabled_Warns(string key, bool enabled, bool expected)
+    {
+        var logger = ValidateWithLog(
+            DeploymentMode.AllInOne, encryption: new EncryptionOptions { Key = key, Enabled = enabled });
+
+        Assert.Equal(expected, logger.Warnings.Any(w => w.Contains("Encryption:Enabled")));
+    }
+
+    [Theory]
+    [InlineData(DeploymentMode.Core)]
+    [InlineData(DeploymentMode.Viewer)]
+    public void NotOutbound_MalformedProxyUrl_OnlyWarns(DeploymentMode mode)
+    {
+        var line = Line();
+        line.OutboundVia = LineOutboundVia.EdgeProxy;
+        line.OutboundProxyBaseUrl = "192.0.2.10/x";
+
+        var logger = ValidateWithLog(mode, line, new IngestOptions { ApiKey = "key" });
+
+        Assert.Single(logger.Warnings, w => w.Contains("Line:OutboundProxyBaseUrl（192.0.2.10/x）"));
+    }
+
+    [Fact]
+    public void Core_OutboundHereTrue_ViaEdgeProxy_DoesNotSayNoEffect()
+    {
+        var line = Line();
+        line.OutboundHere = true;
+        line.ChannelAccessToken = "token";
+        line.OutboundVia = LineOutboundVia.EdgeProxy;
+        line.OutboundProxyBaseUrl = "https://proxy.example/";
+
+        var logger = ValidateWithLog(DeploymentMode.Core, line, new IngestOptions { ApiKey = "key" });
+
+        Assert.DoesNotContain(logger.Warnings, w => w.Contains("Line:OutboundVia=EdgeProxy 只在"));
+    }
+
+    [Fact]
+    public void AllInOne_EncryptionEnabledWithoutKey_IsReportedWithOtherMissingKeys()
+    {
+        var ex = Assert.Throws<InvalidOperationException>(() => DeploymentValidator.Validate(
+            new DeploymentOptions { Mode = DeploymentMode.AllInOne }, new LineOptions(), new ViewerOptions(),
+            new IngestOptions(), new EdgeProxyOptions(), new EncryptionOptions { Enabled = true },
+            NullLogger.Instance));
+
+        Assert.Contains("Line:ChannelSecret", ex.Message);
+        Assert.Contains("Line:ChannelAccessToken", ex.Message);
+        Assert.Contains("Encryption:Key", ex.Message);
+    }
+
+    /// <summary>Edge 沒有資料庫、用不到金鑰，提示「啟用加密」會跟 docs/ENCRYPTION.md 相反。</summary>
+    [Fact]
+    public void Edge_EncryptionKeyWithoutEnabled_DoesNotWarn()
+    {
+        var logger = ValidateWithLog(
+            DeploymentMode.Edge, ingest: new IngestOptions { BaseUrl = "https://core-host", ApiKey = "key" },
+            encryption: new EncryptionOptions { Key = "some-key" });
+
+        Assert.DoesNotContain(logger.Warnings, w => w.Contains("Encryption:Enabled"));
+    }
+
+    /// <summary>PLAN D5 T11：沿用 Core 的設定檔併回 AllInOne（含拉取模式留下的 EdgeBaseUrl）。</summary>
+    [Fact]
+    public void AllInOne_MergedBackPerD5_HasNoNewWarnings()
+    {
+        var logger = ValidateWithLog(
+            DeploymentMode.AllInOne,
+            line: new LineOptions { ChannelSecret = "secret", ChannelAccessToken = "token" },
+            ingest: new IngestOptions
+            {
+                ApiKey = "key", AllowedClientIps = ["192.0.2.2"], EdgeBaseUrl = "https://edge-host",
+            },
+            encryption: new EncryptionOptions { Key = "some-key", Enabled = true });
+
+        Assert.Empty(logger.Warnings);
+    }
+
+    [Theory]
+    [InlineData(LineOutboundVia.Direct, "https://proxy.example/", true)]
+    [InlineData(LineOutboundVia.Direct, "", false)]
+    [InlineData(LineOutboundVia.EdgeProxy, "https://proxy.example/", false)]
+    public void DirectWithProxyUrl_WarnsUrlIgnored(LineOutboundVia via, string url, bool expected)
+    {
+        var line = Line();
+        line.OutboundVia = via;
+        line.OutboundProxyBaseUrl = url;
+
+        var logger = ValidateWithLog(DeploymentMode.AllInOne, line);
+
+        Assert.Equal(expected, logger.Warnings.Any(w => w.Contains("網址被忽略")));
     }
 }

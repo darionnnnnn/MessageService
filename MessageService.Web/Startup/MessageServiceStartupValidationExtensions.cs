@@ -40,11 +40,21 @@ public static class MessageServiceStartupValidationExtensions
         }
 
         var lineOptions = validationScope.ServiceProvider.GetRequiredService<IOptions<LineOptions>>().Value;
+        // 推導本身在 PostConfigure（每次熱重載都會跑），log 放這裡才只記一次
+        if (deploymentMode is not DeploymentMode.EdgeProxy
+            && string.IsNullOrWhiteSpace(app.Configuration["Line:OutboundVia"])
+            && lineOptions.OutboundVia is LineOutboundVia.EdgeProxy)
+        {
+            validationLogger.LogInformation(
+                "Line:OutboundVia 未設定，但 Line:OutboundProxyBaseUrl 有值，推導為經由 EdgeProxy 對外呼叫 LINE。");
+        }
+
         var viewerOptions = validationScope.ServiceProvider.GetRequiredService<IOptions<ViewerOptions>>().Value;
         var ingestOptions = validationScope.ServiceProvider.GetRequiredService<IOptions<IngestOptions>>().Value;
         var edgeProxyOptions = validationScope.ServiceProvider.GetRequiredService<IOptions<EdgeProxyOptions>>().Value;
+        var encryptionOptions = validationScope.ServiceProvider.GetRequiredService<IOptions<EncryptionOptions>>().Value;
         DeploymentValidator.Validate(
-            deploymentOptions, lineOptions, viewerOptions, ingestOptions, edgeProxyOptions, validationLogger,
+            deploymentOptions, lineOptions, viewerOptions, ingestOptions, edgeProxyOptions, encryptionOptions, validationLogger,
             decision);
 
         // 救場沒有觸發、確實在用 SQL Server：偵測站台目錄下是否殘留救場期間累積的 SQLite 資料——

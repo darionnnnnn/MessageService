@@ -1,3 +1,4 @@
+using MessageService.Data.Crypto;
 using MessageService.Options;
 
 namespace MessageService.Services;
@@ -9,7 +10,7 @@ public static class DeploymentValidator
 {
     public static void Validate(
         DeploymentOptions deployment, LineOptions line, ViewerOptions viewer, IngestOptions ingest,
-        EdgeProxyOptions edgeProxy, ILogger logger,
+        EdgeProxyOptions edgeProxy, EncryptionOptions encryption, ILogger logger,
         DatabaseStartupDecision? database = null)
     {
         var mode = deployment.Mode;
@@ -32,12 +33,9 @@ public static class DeploymentValidator
             // 只驗非空不夠：漏打 http:// 這種手滑（例如 "192.0.2.10/MSLine"）不會在啟動時
             // 出事，而是第一則 webhook 進來時 CreateClient 才丟 UriFormatException、被轉發的
             // 通用 catch 吃掉回 502——訊息靜默全掉、log 只剩一則被節流的警告，非常難查
-            if (!Uri.TryCreate(edgeProxy.TargetBaseUrl.Trim(), UriKind.Absolute, out var target)
-                || (target.Scheme != Uri.UriSchemeHttp && target.Scheme != Uri.UriSchemeHttps))
+            if (!HttpBaseAddress.TryCreateHttp(edgeProxy.TargetBaseUrl, out _))
             {
-                throw new InvalidOperationException(
-                    $"EdgeProxy:TargetBaseUrl（{edgeProxy.TargetBaseUrl}）不是合法的 http/https 位址——" +
-                    "請確認有帶 scheme，例如 http://192.0.2.10/MSLine。");
+                throw new InvalidOperationException(InvalidUrl("EdgeProxy:TargetBaseUrl", edgeProxy.TargetBaseUrl));
             }
 
             // 殘留設定只提醒不擋：EdgeProxy 只做轉發，不會用到 Line／Ingest／檢視端／資料庫設定。
@@ -56,22 +54,77 @@ public static class DeploymentValidator
             return;
         }
 
+        // 缺漏全部收集完再一次丟出，部署者不必修一個、重啟一次才看到下一個
+        var errors = new List<string>();
+
         if (mode is DeploymentMode.Edge)
         {
             if (ingest.Channel is IngestChannel.Pull)
             {
                 if (string.IsNullOrWhiteSpace(ingest.ApiKey))
                 {
-                    throw new InvalidOperationException(
-                        "Deployment:Mode=Edge 且 Ingest:Channel=Pull：Pull 模式仍需 ApiKey 驗證 Core 進來的輪詢請求。");
+                    errors.Add(
+                        "Deployment:Mode=Edge 且 Ingest:Channel=Pull：Pull 模式仍需 ApiKey 驗證 Core 進來的輪詢請求，" +
+                        "請設定 Ingest:ApiKey（須與 Core 端相同）。");
                 }
             }
-            else if (string.IsNullOrWhiteSpace(ingest.BaseUrl) || string.IsNullOrWhiteSpace(ingest.ApiKey))
+            else
             {
-                throw new InvalidOperationException(
-                    "Deployment:Mode=Edge 需要設定 Ingest:BaseUrl（Core 模式主機的 ingest API 位址）與 " +
-                    "Ingest:ApiKey（雙邊共用密鑰，須與 Core 端一致），否則 outbox 排出的事件無處可送。");
+                if (string.IsNullOrWhiteSpace(ingest.BaseUrl))
+                {
+                    errors.Add(
+                        "Deployment:Mode=Edge 需要設定 Ingest:BaseUrl（Core 模式主機的 ingest API 位址），" +
+                        "否則 outbox 排出的事件無處可送。");
+                }
+
+                if (string.IsNullOrWhiteSpace(ingest.ApiKey))
+                {
+                    errors.Add("Deployment:Mode=Edge 需要設定 Ingest:ApiKey（雙邊共用密鑰，須與 Core 端相同）。");
+                }
             }
+        }
+
+        // 網址格式只擋這個角色實際會連的；用不到的寫錯只提醒
+        if (!string.IsNullOrWhiteSpace(ingest.BaseUrl))
+        {
+            if (mode is DeploymentMode.AllInOne)
+            {
+                logger.LogWarning(
+                    "Deployment:Mode=AllInOne 不會用到 Ingest:BaseUrl（{BaseUrl}）——如果這台原本是 Edge，" +
+                    "請確認設定檔名沒有被改掉。", ingest.BaseUrl);
+            }
+            else
+            {
+                CheckUrl("Ingest:BaseUrl", ingest.BaseUrl,
+                    used: mode is DeploymentMode.Edge && ingest.Channel is not IngestChannel.Pull);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(ingest.EdgeBaseUrl))
+        {
+            // 與 EdgePullService 的註冊條件一致
+            CheckUrl("Ingest:EdgeBaseUrl", ingest.EdgeBaseUrl, used: capabilities.HasDatabaseAccess);
+        }
+
+        if (mode is DeploymentMode.Edge && ingest.Channel is IngestChannel.Pull
+            && ingest.AllowedClientIps.All(string.IsNullOrWhiteSpace))
+        {
+            logger.LogWarning(
+                "Deployment:Mode=Edge 且 Ingest:Channel=Pull，但 Ingest:AllowedClientIps 是空的——" +
+                "Core 的輪詢會全部被擋下，訊息取不走。請填入 Core 主機的 IP。");
+        }
+
+        // FieldCipher 建構子也會擋，但那時本方法已跑完，缺漏會分兩次才講完
+        if (encryption.Enabled && string.IsNullOrWhiteSpace(encryption.Key))
+        {
+            errors.Add("Encryption:Enabled=true 需要設定 Encryption:Key（base64 編碼的 32 bytes 金鑰）。");
+        }
+
+        // 沒有資料庫的角色用不到金鑰（docs/ENCRYPTION.md 要求 Edge 維持不啟用），不提示
+        if (capabilities.HasDatabaseAccess && !encryption.Enabled && !string.IsNullOrWhiteSpace(encryption.Key))
+        {
+            logger.LogWarning(
+                "Encryption:Key 有值但 Encryption:Enabled 不是 true——新寫入的資料不會加密。");
         }
 
         // 暫存區比單一檔案的上限還小的話，最大的那種檔案永遠塞不進去。不擋啟動：
@@ -96,17 +149,18 @@ public static class DeploymentValidator
         }
 
         // 設了 Edge 位址卻沒有金鑰：輪詢每一輪都會被 Edge 回 401，表現成「一直退避」很難查
-        if (!string.IsNullOrWhiteSpace(ingest.EdgeBaseUrl) && string.IsNullOrWhiteSpace(ingest.ApiKey))
+        if (capabilities.HasDatabaseAccess
+            && !string.IsNullOrWhiteSpace(ingest.EdgeBaseUrl) && string.IsNullOrWhiteSpace(ingest.ApiKey))
         {
-            throw new InvalidOperationException(
-                "設定了 Ingest:EdgeBaseUrl（要主動輪詢 Edge）就必須同時設定 Ingest:ApiKey，" +
+            errors.Add(
+                "設定了 Ingest:EdgeBaseUrl（要主動輪詢 Edge）就必須同時設定 Ingest:ApiKey（須與 Edge 端相同），" +
                 "否則每一輪輪詢都會被 Edge 端的金鑰驗證擋成 401。");
         }
 
         if (mode is DeploymentMode.Core && string.IsNullOrWhiteSpace(ingest.ApiKey))
         {
-            throw new InvalidOperationException(
-                "Deployment:Mode=Core 需要設定 Ingest:ApiKey 以驗證 /api/ingest/* 進來的請求。");
+            errors.Add(
+                "Deployment:Mode=Core 需要設定 Ingest:ApiKey（須與 Edge 端相同）以驗證 /api/ingest/* 進來的請求。");
         }
 
         // Edge 沒有資料庫連線，檢視端整組服務都開不起來——顯式設 true 多半是從別台主機複製
@@ -114,14 +168,14 @@ public static class DeploymentValidator
         // 「多餘設定」而是「期待的功能不會存在」，寧可啟動失敗講清楚，不要讓人以為檢視端有開
         if (mode is DeploymentMode.Edge && viewer.Enabled == true)
         {
-            throw new InvalidOperationException(
+            errors.Add(
                 "Deployment:Mode=Edge 沒有資料庫連線，無法啟用檢視端（Viewer:Enabled=true）。" +
                 "請移除這個設定，或改用 AllInOne／Core／Viewer 模式。");
         }
 
         if (capabilities.ReceivesWebhook && string.IsNullOrWhiteSpace(line.ChannelSecret))
         {
-            throw new InvalidOperationException(
+            errors.Add(
                 "這個模式會收 LINE webhook（Deployment:Mode=AllInOne 或 Edge），需要設定 Line:ChannelSecret 才能驗證簽章。");
         }
 
@@ -131,7 +185,7 @@ public static class DeploymentValidator
         // 打 401，而且不是啟動就爆炸、是跑起來後才悄悄一直失敗，所以要擋在啟動關卡
         if (capabilities.OutboundHere && string.IsNullOrWhiteSpace(line.ChannelAccessToken))
         {
-            throw new InvalidOperationException(
+            errors.Add(
                 "這台主機會對外呼叫 LINE API（Line:OutboundHere 判定為 true），需要設定 " +
                 "Line:ChannelAccessToken，否則媒體下載與頭貼快取會在背景服務啟動後持續打 401。");
         }
@@ -141,27 +195,33 @@ public static class DeploymentValidator
         {
             if (string.IsNullOrWhiteSpace(line.OutboundProxyBaseUrl))
             {
-                throw new InvalidOperationException(
+                errors.Add(
                     "設定了 Line:OutboundVia=EdgeProxy，必須同時設定 Line:OutboundProxyBaseUrl（EdgeProxy 主機的位址，" +
                     "例如 http://192.0.2.10/MSLine），否則外送請求無處可送。");
             }
-
-            if (!Uri.TryCreate(line.OutboundProxyBaseUrl.Trim(), UriKind.Absolute, out var proxyUri)
-                || (proxyUri.Scheme != Uri.UriSchemeHttp && proxyUri.Scheme != Uri.UriSchemeHttps))
+            else
             {
-                throw new InvalidOperationException(
-                    $"Line:OutboundProxyBaseUrl（{line.OutboundProxyBaseUrl}）不是合法的 http/https 位址——" +
-                    "請確認有帶 scheme，例如 http://192.0.2.10/MSLine。");
+                // Edge 即使不對外打 LINE，/edge-admin 的錯誤分頁仍會連這個網址
+                CheckUrl("Line:OutboundProxyBaseUrl", line.OutboundProxyBaseUrl,
+                    used: capabilities.OutboundHere || mode is DeploymentMode.Edge);
             }
 
-            // 非 Edge／AllInOne 模式（也就是不會對外打 LINE 的模式）設了 OutboundVia=EdgeProxy
+            // 這台不對外打 LINE 卻設了 OutboundVia=EdgeProxy
             // → 記 Warning 說明不會有作用（比照同檔既有「Ingest:Channel 只在 Edge 有作用」那段的寫法）
-            if (mode is not (DeploymentMode.Edge or DeploymentMode.AllInOne))
+            if (!capabilities.OutboundHere)
             {
                 logger.LogWarning(
-                    "Line:OutboundVia=EdgeProxy 只在對外打 LINE API 的模式（Deployment:Mode=Edge 或 AllInOne）有作用，" +
+                    "Line:OutboundVia=EdgeProxy 只在對外打 LINE API 的模式（Line:OutboundHere 判定為 true）有作用，" +
                     "這台主機（{Mode}）的設定不會有任何效果。", mode);
             }
+        }
+
+        if (line.OutboundVia is LineOutboundVia.Direct && !string.IsNullOrWhiteSpace(line.OutboundProxyBaseUrl))
+        {
+            logger.LogWarning(capabilities.OutboundHere
+                ? "Line:OutboundVia=Direct，Line:OutboundProxyBaseUrl 的網址被忽略；要經由 EdgeProxy 請把 " +
+                  "Line:OutboundVia 改成 EdgeProxy 或刪掉。"
+                : "這台不對外呼叫 LINE，Line:OutboundProxyBaseUrl 的網址被忽略，可以移除。");
         }
 
         // Core／Viewer 顯式把 OutboundHere 開成 true 表示「由這台打 LINE 內容／profile API」，
@@ -217,7 +277,7 @@ public static class DeploymentValidator
         // 的更基本錯誤，寧可啟動失敗講清楚，不要留給 EF 在 UseSqlServer(null) 時丟出難懂的例外
         if (db.EffectiveProvider == "SqlServer" && !db.HasSqlServerConnectionString)
         {
-            throw new InvalidOperationException(
+            errors.Add(
                 "Database:Provider 是 SqlServer，但 ConnectionStrings:SqlServer 沒有設定值或是空字串，" +
                 "無法連線。請設定連線字串，或移除 Database:Provider 讓程式依連線字串自動推導。");
         }
@@ -266,5 +326,31 @@ public static class DeploymentValidator
                 "可能是從其他主機複製 appsettings 時忘記清掉，請確認是否為刻意保留。");
         }
 
+        if (errors.Count > 0)
+        {
+            throw new InvalidOperationException(string.Join(Environment.NewLine, errors));
+        }
+
+        void CheckUrl(string key, string url, bool used)
+        {
+            if (HttpBaseAddress.TryCreateHttp(url, out _))
+            {
+                return;
+            }
+
+            if (used)
+            {
+                errors.Add(InvalidUrl(key, url));
+            }
+            else
+            {
+                logger.LogWarning(
+                    "{Key}（{Url}）不是合法的 http/https 位址；這台主機（{Mode}）用不到它，不影響啟動。",
+                    key, url, mode);
+            }
+        }
     }
+
+    private static string InvalidUrl(string key, string url) =>
+        $"{key}（{url}）不是合法的 http/https 位址——請確認有帶 scheme，例如 http://192.0.2.10/MSLine。";
 }

@@ -28,7 +28,7 @@ public class OutboxForwarderService(
     private readonly HeartbeatOptions _heartbeatOptions = heartbeatOptions.Value;
     private readonly string _targetDescription = string.IsNullOrWhiteSpace(ingestOptions.Value.BaseUrl)
         ? "未設定 Ingest:BaseUrl"
-        : HttpBaseAddress.Create(ingestOptions.Value.BaseUrl).ToString();
+        : HttpBaseAddress.ForDisplay(ingestOptions.Value.BaseUrl, "");
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {

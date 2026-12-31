@@ -318,6 +318,25 @@ public class LineProfileClientTests
     }
 
     [Fact]
+    public async Task DownloadPictureAsync_DirectWithMalformedProxyUrl_StillDownloadsDirectly()
+    {
+        var requestedUrls = new List<string>();
+        var handler = new FakeHttpMessageHandler(req =>
+        {
+            requestedUrls.Add(req.RequestUri!.ToString());
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([1, 2, 3]) };
+        });
+        var client = new LineProfileClient(
+            new FakeHttpClientFactory(handler),
+            CreateOptions(new LineOptions { OutboundVia = LineOutboundVia.Direct, OutboundProxyBaseUrl = "192.0.2.10/x" }),
+            NullLogger<LineProfileClient>.Instance);
+
+        await client.DownloadPictureAsync("https://profile.line-scdn.net/pic.jpg", null, false, CancellationToken.None);
+
+        Assert.Equal(["https://profile.line-scdn.net/pic.jpg"], requestedUrls);
+    }
+
+    [Fact]
     public async Task DownloadPictureAsync_PictureOversizedWithoutContentLength_ReportsPermanentlyUnavailable()
     {
         // LINE 回應若未帶 Content-Length，但在 ReadAsByteArrayAsync 讀取後發現超過 MaxImageSize，

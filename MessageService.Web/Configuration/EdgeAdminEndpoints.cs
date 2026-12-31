@@ -30,11 +30,12 @@ public static class EdgeAdminEndpoints
             EdgeSettingsStore store,
             HttpContext context,
             IHttpClientFactory httpClientFactory,
+            IOptionsMonitor<LineOptions> lineOptionsMonitor,
             LogRingBuffer ringBuffer,
             DeploymentCapabilities capabilities) =>
         {
             var model = await BuildViewModelAsync(
-                config, store, httpClientFactory, ringBuffer, capabilities,
+                config, store, httpClientFactory, lineOptionsMonitor, ringBuffer, capabilities,
                 saved: context.Request.Query.ContainsKey("saved"));
 
             return RenderPage(context, model);
@@ -65,7 +66,7 @@ public static class EdgeAdminEndpoints
             }
 
             var model = await BuildViewModelAsync(
-                config, store, httpClientFactory, ringBuffer, capabilities,
+                config, store, httpClientFactory, lineOptionsMonitor, ringBuffer, capabilities,
                 saved: false, lineTestResults: testResults, activeTab: "connection");
 
             return RenderPage(context, model);
@@ -189,6 +190,7 @@ public static class EdgeAdminEndpoints
         IConfiguration config,
         EdgeSettingsStore store,
         IHttpClientFactory httpClientFactory,
+        IOptionsMonitor<LineOptions> lineOptionsMonitor,
         LogRingBuffer ringBuffer,
         DeploymentCapabilities capabilities,
         bool saved,
@@ -198,7 +200,7 @@ public static class EdgeAdminEndpoints
         // 錯誤排查：本機緩衝快照、今日 log 檔尾、EdgeProxy 端錯誤
         var localErrors = ringBuffer.Snapshot();
         var (todayLogContent, todayLogErrorMessage) = ReadTodayLogTail();
-        var (proxyErrors, proxyStatusMessage) = await FetchProxyErrorsAsync(httpClientFactory, config);
+        var (proxyErrors, proxyStatusMessage) = await FetchProxyErrorsAsync(httpClientFactory, lineOptionsMonitor.CurrentValue);
 
         return new EdgeAdminViewModel(
             // 讀取目前生效設定值（包含加密設定檔覆蓋）
@@ -266,13 +268,11 @@ public static class EdgeAdminEndpoints
 
     private static async Task<(IReadOnlyList<LogBufferEntry>? Entries, string? StatusMessage)> FetchProxyErrorsAsync(
         IHttpClientFactory httpClientFactory,
-        IConfiguration config)
+        LineOptions lineOptions)
     {
-        var outboundVia = config["Line:OutboundVia"];
-        var isEdgeProxy = string.Equals(outboundVia, "EdgeProxy", StringComparison.OrdinalIgnoreCase);
-        var outboundProxyBaseUrl = config["Line:OutboundProxyBaseUrl"];
+        var outboundProxyBaseUrl = lineOptions.OutboundProxyBaseUrl;
 
-        if (!isEdgeProxy || string.IsNullOrWhiteSpace(outboundProxyBaseUrl))
+        if (lineOptions.OutboundVia is not LineOutboundVia.EdgeProxy || string.IsNullOrWhiteSpace(outboundProxyBaseUrl))
         {
             return (null, "本主機未使用 EdgeProxy");
         }

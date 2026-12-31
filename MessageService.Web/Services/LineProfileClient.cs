@@ -140,7 +140,9 @@ public class LineProfileClient : ILineProfileClient
         try
         {
             var options = _optionsMonitor.CurrentValue;
-            var proxyBaseAddress = !string.IsNullOrWhiteSpace(options.OutboundProxyBaseUrl)
+            // Direct 時網址不會用到，寫錯也不可以讓頭貼下載失敗
+            var proxyBaseAddress = options.OutboundVia == LineOutboundVia.EdgeProxy
+                && !string.IsNullOrWhiteSpace(options.OutboundProxyBaseUrl)
                 ? HttpBaseAddress.Create(options.OutboundProxyBaseUrl)
                 : null;
             requestUrl = LineImageUrlRewriter.Rewrite(pictureUrl, options.OutboundVia, proxyBaseAddress);

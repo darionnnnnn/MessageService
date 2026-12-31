@@ -23,11 +23,11 @@ public class ProfileRefreshService(
     /// 標成 LINE 的網域會讓人去開錯誤的防火牆洞（實測踩過）。</summary>
     private readonly string _internalTarget = string.IsNullOrWhiteSpace(ingestOptions.Value.BaseUrl)
         ? "本機資料庫"
-        : new Uri(HttpBaseAddress.Create(ingestOptions.Value.BaseUrl), "api/ingest/profiles/staleness").ToString();
+        : HttpBaseAddress.ForDisplay(ingestOptions.Value.BaseUrl, "api/ingest/profiles/staleness");
 
     private readonly string? _internalHost = string.IsNullOrWhiteSpace(ingestOptions.Value.BaseUrl)
         ? null
-        : HttpBaseAddress.Create(ingestOptions.Value.BaseUrl).Host;
+        : HttpBaseAddress.HostForDisplay(ingestOptions.Value.BaseUrl);
 
     /// <summary>清理過期抑制項目的門檻：當項目數超過此值時進行清理。</summary>
     private const int CleanupThreshold = 1000;
