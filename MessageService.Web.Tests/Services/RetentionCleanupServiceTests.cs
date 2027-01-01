@@ -41,6 +41,7 @@ public class RetentionCleanupServiceTests : IDisposable
     private RetentionCleanupService CreateService() => new(
         _provider.GetRequiredService<IServiceScopeFactory>(),
         OptionsFactory.Create(new RetentionOptions()),
+        TimeProvider.System,
         NullLogger<RetentionCleanupService>.Instance);
 
     private async Task SetRetentionDaysAsync(int days)
@@ -453,6 +454,7 @@ public class RetentionCleanupServiceTests : IDisposable
         var service = new RetentionCleanupService(
             provider.GetRequiredService<IServiceScopeFactory>(),
             OptionsFactory.Create(new RetentionOptions()),
+            TimeProvider.System,
             NullLogger<RetentionCleanupService>.Instance);
 
         await service.RunCleanupAsync(CancellationToken.None);

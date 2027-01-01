@@ -242,7 +242,7 @@ public class MessagesController(
         since = Math.Max(since, 0);
 
         // 先讀最大值再查列：沒查到列時回這個值，期間才套用的變更流水號更大，下一輪仍拿得到。
-        // 群組訊息被清空後流水號重新起算，所以游標必須能變小
+        // 有變更的訊息都被清空後最大值是 0，所以游標必須能變小
         var latest = await GetLatestChangeSeqAsync(groupId, cancellationToken);
 
         // 用「大於等於」：流水號相同的列可能分屬兩批，重送最後一筆沒有副作用

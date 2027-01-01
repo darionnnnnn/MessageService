@@ -50,8 +50,7 @@
    - 五種角色的能力矩陣、兩台拓撲兩種切法的完整比較見 [DEPLOYMENT-MODES.md](DEPLOYMENT-MODES.md)
 2. **SQL Server 還是 SQLite？**
    - 正式環境、多人同時查詢 → SQL Server：填 `ConnectionStrings:SqlServer` 就好，不用另外設
-     `Database:Provider`——沒填就自動用 SQLite、填了就自動用 SQL Server（見
-     [DEPLOYMENT-MODES.md](DEPLOYMENT-MODES.md) 的 `Database:Provider` 說明）
+     `Database:Provider`——沒填就自動用 SQLite、填了就自動用 SQL Server
    - 單機小規模、省成本 → SQLite（單一檔案，什麼都不用填，本文件預設值）
    - 單機部署（AllInOne）額外多一層保護：填了 SQL Server 連線字串但啟動時連不上／schema
      不對，會自動改用本機 SQLite 撐起服務（`Database:SqliteFallback`，預設開啟），不會直接
@@ -113,7 +112,7 @@ dotnet publish MessageService.Web -c Release -o C:\Deploy\MessageService
 
 ### 升級既有站台
 
-設定檔不用改，照下面的順序做：
+除了下面寫到的，設定檔不用改。照這個順序做：
 
 1. 到 LINE Console 確認 **Webhook redelivery** 已開。停機期間的訊息要靠 LINE 重送
 2. 開檢視端設定頁的「主機狀態」。**顯示救援模式**時，代表填了 SQL Server 但實際在用本機 SQLite：
@@ -126,13 +125,17 @@ dotnet publish MessageService.Web -c Release -o C:\Deploy\MessageService
    | 填了 `ForwardedHeaders:KnownProxies` 或 `KnownNetworks`，沒寫 `UseForwardedHeaders` | 採信那些代理送來的來源位址 |
    | 填了 `Line:OutboundProxyBaseUrl`，沒寫 `Line:OutboundVia` | 對 LINE 的請求走那個代理 |
 
-4. 停應用程式集區，備份整個站台目錄（含設定檔與 `Db\`）。資料庫不在站台目錄裡的另外備份
-5. 用覆蓋式重佈放上新的程式檔 → 啟動 → `GET /healthz/ready` 回 200
+4. 停應用程式集區，備份整個站台目錄（含設定檔與 `Db\`）。資料庫不在站台目錄裡的另外備份。
+   用 SQL Server 的 `AllInOne` 在設定檔加上 `Database:SqliteFallback=false`：資料表更新失敗時站台會起不來，
+   原因寫在 log；不加的話會改用本機 SQLite 照常啟動，下一步的檢查一樣回 200
+5. 用覆蓋式重佈放上新的程式檔 → 啟動 → `GET /healthz/ready` 回 200。第 4 步加的那一行，
+   沒有搭配 Viewer 時拿掉並回收集區
 
-拆機時逐台做，順序是 Core → Viewer → Edge。
+多台時逐台做：先升負責更新資料表的那台（`AllInOne` 或 `Core`），再升 `Viewer`，最後 `Edge`。
 
 **回退**：停集區 → 用備份還原**程式檔**，`Db\` 不還原 → 啟動。設定檔若用了上面兩種省略的寫法，
 要先補上 `UseForwardedHeaders: true` 與 `Line:OutboundVia: EdgeProxy`，舊的程式檔不會自動判斷。
+還沒送出的收回與編輯會留在 `outbox.db`，舊的程式檔不會處理。
 
 ---
 
@@ -225,6 +228,7 @@ Edge 的加密設定檔 `Db\edge-settings.dat`。
 兩種資料庫都由程式啟動時自動建表與升級（`Database:AutoMigrate`，預設開啟），不用手動做任何事。
 
 SQL Server 要先備妥：一個空的資料庫，以及對它有 `db_owner` 權限的登入。
+獨立的 `Viewer` 不更新資料表，登入只需要 `db_datareader` 與 `db_datawriter`（存設定、刪除訊息要寫入）。
 
 **環境規定不能讓程式改資料表時**，把 `Database:AutoMigrate` 設成 `false`，由有權限的人在裝了 .NET SDK 的機器上執行
 （先裝一次工具：`dotnet tool install --global dotnet-ef`）：
@@ -878,7 +882,8 @@ SQL Server 沒有這個問題，不需要對應的步驟。
   |---|---|
   | 所有 `AllowedClientIps` 白名單、`WebhookSource:*`、兩把 LINE 金鑰、`Line:OutboundVia`、`Line:OutboundProxyBaseUrl`、更換 `Ingest:ApiKey` | `ForwardedHeaders:*`、`Viewer:Enabled`、`Ingest:ApiKey`（從無到有）、`Ingest:BaseUrl`、`Ingest:EdgeBaseUrl`、`Ingest:Channel`、`EdgeProxy:TargetBaseUrl`、`Database:*`、`ConnectionStrings:*` |
 
-- **Edge 用設定頁存過的項目，一律到設定頁改。** 加密檔優先於設定檔，改後者不會生效。
+- **Edge 只要在設定頁按過儲存，頁面上的項目就一律到設定頁改**，包含當時沒動過的 webhook 來源限制。
+  加密檔優先於設定檔，改後者可能沒有作用，IP 清單還可能兩邊混在一起。
 - **換角色要先停集區**，改檔名後綴，同時改掉或刪掉檔案裡的 `Deployment:Mode`，再啟動。兩者不一致會啟動失敗；
   執行中改檔名會立刻失去所有設定，檢視端回 403、webhook 回 401。
 - 後端在 nginx 後面時，`Http:UseHttpsRedirection` 維持關閉，否則 webhook 會收到轉址而失敗；
@@ -915,8 +920,9 @@ SQL Server 沒有這個問題，不需要對應的步驟。
 4. 內部使用者用同一個網域開，內網 DNS 指到 nginx 的內網 IP。用 IP 開會被關閉連線。
 5. 防火牆不讓使用者網段直連後端；Edge 與監控另外放行。
 
-確認方式：從白名單內的電腦開得到；從白名單外的電腦開回 403，而且後端 log 記的是**那台電腦的 IP**。
-記的是 nginx 的 IP 時，代表第 2 步沒有生效，多半是忘了回收集區。
+確認方式：從白名單內的電腦開得到，而且後端 log 沒有「前面的代理沒有被信任」的警告；
+從白名單外的電腦開回 403，這是 nginx 擋下的，只出現在 nginx 的 access log。
+白名單內也得到 403、頁面寫著「前面有代理伺服器」，或 log 有上面那則警告時，代表第 2 步沒有生效，多半是忘了回收集區。
 
 ### J4. 切換 LINE 對外請求
 
@@ -928,7 +934,7 @@ SQL Server 沒有這個問題，不需要對應的步驟。
    （留空字串會啟動失敗）：寫著 `Direct` 又填網址的話仍然是直連，測試照樣成功，等到防火牆收掉外網才會壞。
 3. 用設定頁做連線測試，再發一張圖片與一段影片，**並確認新路徑那台有收到 `/line/` 開頭的請求**：nginx 看
    `C:\ms-nginx\logs\access-日期.log`；`EdgeProxy` 看 IIS 記錄（預設在 `C:\inetpub\logs\LogFiles`，約一分鐘後才寫入），
-   它自己的 `logs\` 只記失敗的轉發。Edge 狀態頁的「可達」最多晚一分鐘更新。
+   它自己的 `logs\` 只記失敗的轉發。檢視端「主機狀態」裡 Edge 那一列的 EdgeProxy 欄最多晚一分鐘更新，要重新整理才看得到。
 4. 關掉舊路徑。
 
 切換後要立刻確認：連續失敗約 2～3 小時後，那段期間的媒體就不會再自動重試。
@@ -951,7 +957,7 @@ Edge 用設定頁改過的值存在加密檔裡，不會出現在設定檔，要
    Edge 連不到原機、要用拉取模式時：原機另填 `Ingest:EdgeBaseUrl` 並回收集區；Edge 填 `Ingest:Channel=Pull` 與
    `Ingest:AllowedClientIps`（原機的 IP）。
 3. 改 webhook 入口指到 Edge，發一則測試訊息，在檢視端看到才繼續。
-4. 等原機的佇列歸零（檢視端設定頁「主機狀態」的佇列欄）→ 停原機集區 → 換成 `Core` 角色，**保留原本的
+4. 等原機的佇列歸零（檢視端設定頁「主機狀態」的「Outbox 積壓」欄）→ 停原機集區 → 換成 `Core` 角色，**保留原本的
    `ConnectionStrings`**，移除設定檔裡寫的 `Line:OutboundHere` → 啟動。佇列裡還有殘留時，`Core` 會在啟動後把它送完。
 
 ### J7. Edge＋Core 併回 AllInOne
@@ -963,11 +969,13 @@ Edge 用設定頁改過的值存在加密檔裡，不會出現在設定檔，要
 3. 停集區 → 換成 `AllInOne` 角色 → 啟動。
 4. 改 webhook 入口指到這台，發一則測試訊息。
 5. 先等兩分鐘，再確認下面兩項，都符合才停用 Edge。「主機狀態」每分鐘才更新一次，剛切換時看到的 0 可能是切換前的數字。
-   - 「主機狀態」裡 Edge 那一列在線上，而且佇列是 0。
+   - 「主機狀態」裡 Edge 那一列在線上，而且「Outbox 積壓」是 0。
    - Edge 的 log 沒有死信（dead-lettered）提醒，也沒有「收回或編輯事件尚未送出」；有的話要等到之後出現
-     「積壓的收回與編輯事件已全部送出」。佇列欄不含收回與編輯。
+     「積壓的收回與編輯事件已全部送出」。「Outbox 積壓」不含收回與編輯。
 
    太早停用時，沒送完的訊息留在 Edge 的 `outbox.db`，重新啟動 Edge 就會補送。
+6. 確定不會再啟動舊的 Edge 之後，把 `Ingest:EdgeBaseUrl`、`Ingest:ApiKey`、`Ingest:AllowedClientIps` 一起移除並回收集區，
+   再到「主機狀態」移除舊 Edge 那一列。留著 `Ingest:EdgeBaseUrl` 會一直輪詢，log 每 10 分鐘一則警告。
 
 ---
 
@@ -994,4 +1002,5 @@ Edge 用設定頁改過的值存在加密檔裡，不會出現在設定檔，要
 - [LINE-BOT-SETUP.md](LINE-BOT-SETUP.md) — LINE Bot 建立與本機測試的完整逐步教學（含疑難排解）
 - [DEPLOYMENT-MODES.md](DEPLOYMENT-MODES.md) — AllInOne／Edge／Core／Viewer／EdgeProxy 五種角色的架構與設計理由
 - [ENCRYPTION.md](ENCRYPTION.md) — 應用層加密設定
-- [README.md](../README.md) — 完整設定鍵清單、資料表結構
+- [README.md](../README.md) — 要填的設定、資料表結構、API
+- [SETTINGS.md](SETTINGS.md) — 有預設值、一般不用填的進階設定

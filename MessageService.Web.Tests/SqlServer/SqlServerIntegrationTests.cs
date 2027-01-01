@@ -128,7 +128,7 @@ public class SqlServerIntegrationTests : IDisposable
             Assert.Equal(unsentAt, m.UnsentAt);
             Assert.Equal("原本的文字", m.Text);
         });
-        Assert.Equal([1L, 2L], messages.Select(m => m.ChangeSeq!.Value));
+        Assert.True(messages[0].ChangeSeq > 0 && messages[1].ChangeSeq > messages[0].ChangeSeq);
         Assert.Empty(await dbContext.PendingMessageChanges.ToListAsync());
     }
 
@@ -150,7 +150,7 @@ public class SqlServerIntegrationTests : IDisposable
         var message = Assert.Single(await dbContext.GroupMessages.AsNoTracking().ToListAsync());
         Assert.Equal("編輯後的文字", message.Text);
         Assert.Equal(editedAt, message.EditedAt);
-        Assert.Equal(1, message.ChangeSeq);
+        Assert.NotNull(message.ChangeSeq);
         Assert.Empty(await dbContext.PendingMessageChanges.ToListAsync());
     }
 

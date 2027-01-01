@@ -64,8 +64,13 @@ public class MessageChangeApplier(
             return;
         }
 
+        // 以目前時間墊底：只取現存最大值加一的話，流水號最大的訊息被清除後號碼會倒退重用，
+        // 手上還拿著舊起點的頁面就漏掉變更。時鐘被往回校正時，則靠最大值加一繼續前進
+        var floor = timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
         Expression<Func<GroupMessage, long?>> nextChangeSeq = _ =>
-            (dbContext.GroupMessages.Where(x => x.GroupId == groupId).Max(x => x.ChangeSeq) ?? 0) + 1;
+            dbContext.GroupMessages
+                .Where(x => x.GroupId == groupId && x.ChangeSeq >= floor)
+                .Max(x => x.ChangeSeq) + 1 ?? floor;
 
         foreach (var change in changes)
         {

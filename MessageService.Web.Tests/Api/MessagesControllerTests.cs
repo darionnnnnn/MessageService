@@ -1199,6 +1199,13 @@ public class MessagesControllerTests : IDisposable
             CancellationToken.None));
     }
 
+    private async Task<long?> ChangeSeqOfAsync(string lineMessageId)
+    {
+        using var scope = _fixture.Factory.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<MessageDbContext>().GroupMessages
+            .Where(m => m.LineMessageId == lineMessageId).Select(m => m.ChangeSeq).SingleAsync();
+    }
+
     private async Task<MessageChangesDto> GetChangesAsync(long? since = null, string groupId = GroupId) =>
         (await _fixture.Client.GetFromJsonAsync<MessageChangesDto>(
             $"/api/groups/{groupId}/messages/changes" + (since is null ? "" : $"?since={since}")))!;
@@ -1251,7 +1258,7 @@ public class MessagesControllerTests : IDisposable
         Assert.False(unsent.IsEdited);
         Assert.Equal("收回我", unsent.Text);
         Assert.Empty(changes.RemovedIds);
-        Assert.Equal(2, changes.ChangeCursor);
+        Assert.Equal(await ChangeSeqOfAsync("m3"), changes.ChangeCursor);
 
         // 清單走同一條組裝路徑
         var page = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>($"/api/groups/{GroupId}/messages");
@@ -1315,7 +1322,7 @@ public class MessagesControllerTests : IDisposable
         Assert.Equal("visible", Assert.Single(changes.Messages).Text);
         Assert.Equal([byKeywordId, byUserId], changes.RemovedIds);
         // 游標依未過濾的列計算：最後一列是被隱藏的那則
-        Assert.Equal(3, changes.ChangeCursor);
+        Assert.Equal(await ChangeSeqOfAsync("m2"), changes.ChangeCursor);
     }
 
     [Fact]
@@ -1400,7 +1407,7 @@ public class MessagesControllerTests : IDisposable
         var second = await GetChangesAsync(first.ChangeCursor);
 
         Assert.Contains(second.Messages, m => m.Text == "second" && m.IsUnsent);
-        Assert.Equal(2, second.ChangeCursor);
+        Assert.Equal(first.ChangeCursor + 1, second.ChangeCursor);
     }
 
     [Fact]
@@ -1416,16 +1423,15 @@ public class MessagesControllerTests : IDisposable
             return Task.CompletedTask;
         });
         // 讓別群組的最大流水號大於本群組，游標混到別群組時才看得出來
-        await ApplyChangeAsync(SideEvent.EditKind, "m-other", "other-group-edited", groupId: "G2");
-        await ApplyChangeAsync(SideEvent.UnsendKind, "m-other", groupId: "G2");
-        await ApplyChangeAsync(SideEvent.UnsendKind, "m1");
+        await ApplyChangeAsync(SideEvent.EditKind, "m-other", "other-group-edited", groupId: "G2", hostNow: now.AddMinutes(1));
+        await ApplyChangeAsync(SideEvent.UnsendKind, "m1", hostNow: now);
 
         var changes = await GetChangesAsync(0);
         var page = await _fixture.Client.GetFromJsonAsync<MessagesPageDto>($"/api/groups/{GroupId}/messages");
 
         Assert.Equal("mine", Assert.Single(changes.Messages).Text);
         Assert.Empty(changes.RemovedIds);
-        Assert.Equal(1, page!.ChangeCursor);
+        Assert.Equal(await ChangeSeqOfAsync("m1"), page!.ChangeCursor);
     }
 
     [Fact]
@@ -1445,7 +1451,7 @@ public class MessagesControllerTests : IDisposable
             await ApplyChangeAsync(SideEvent.UnsendKind, $"m{i}");
         }
         var before = await GetChangesAsync(0);
-        Assert.Equal(3, before.ChangeCursor);
+        Assert.Equal(await ChangeSeqOfAsync("m3"), before.ChangeCursor);
 
         (await _fixture.Client.DeleteAsync($"/api/groups/{GroupId}/messages")).EnsureSuccessStatusCode();
         var emptied = await GetChangesAsync(before.ChangeCursor);
@@ -1461,7 +1467,8 @@ public class MessagesControllerTests : IDisposable
 
         var after = await GetChangesAsync(emptied.ChangeCursor);
         Assert.Equal("new", Assert.Single(after.Messages).Text);
-        Assert.Equal(1, after.ChangeCursor);
+        // 手上仍是清空前起點的頁面也要拿得到，所以號碼不可倒退
+        Assert.True(after.ChangeCursor > before.ChangeCursor);
     }
 
     [Fact]

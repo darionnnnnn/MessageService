@@ -18,6 +18,7 @@ public class MessageChangeApplierTests : IDisposable
     private readonly SqliteConnection _connection;
     private readonly MessageDbContext _dbContext;
     private readonly MessageChangeApplier _applier;
+    private readonly FakeTimeProvider _clock = new() { Now = T0 };
 
     public MessageChangeApplierTests()
     {
@@ -36,11 +37,14 @@ public class MessageChangeApplierTests : IDisposable
     private MessageDbContext CreateContext(params IInterceptor[] interceptors) => new(
         new DbContextOptionsBuilder<MessageDbContext>().UseSqlite(_connection).AddInterceptors(interceptors).Options);
 
-    private static MessageChangeApplier CreateApplier(MessageDbContext dbContext) =>
-        new(dbContext, TimeProvider.System, NullLogger<MessageChangeApplier>.Instance);
+    private MessageChangeApplier CreateApplier(MessageDbContext dbContext) =>
+        new(dbContext, _clock, NullLogger<MessageChangeApplier>.Instance);
 
-    private static DirectIngestSink CreateSink(MessageDbContext dbContext) =>
+    private DirectIngestSink CreateSink(MessageDbContext dbContext) =>
         new(dbContext, CreateApplier(dbContext), NullLogger<DirectIngestSink>.Instance);
+
+    /// <summary>測試時鐘停在 T0 時，群組內第 n 次變更的流水號。</summary>
+    private static long Seq(int n) => T0.ToUnixTimeMilliseconds() + n - 1;
 
     private static SideEvent Unsend(int seconds = 10, string groupId = "G1", string lineMessageId = "m1") =>
         new(SideEvent.UnsendKind, $"unsend-{seconds}", groupId, lineMessageId, T0.AddSeconds(seconds), null);
@@ -86,7 +90,7 @@ public class MessageChangeApplierTests : IDisposable
 
         var message = await MessageAsync();
         Assert.Equal(T0.AddSeconds(10), message.UnsentAt);
-        Assert.Equal(1, message.ChangeSeq);
+        Assert.Equal(Seq(1), message.ChangeSeq);
         Assert.Equal("original", message.Text);
         Assert.Null(message.EditedAt);
         Assert.Empty(await PendingAsync());
@@ -103,7 +107,7 @@ public class MessageChangeApplierTests : IDisposable
 
         var message = await MessageAsync();
         Assert.Equal(T0.AddSeconds(10), message.UnsentAt);
-        Assert.Equal(1, message.ChangeSeq);
+        Assert.Equal(Seq(1), message.ChangeSeq);
         Assert.Empty(await PendingAsync());
     }
 
@@ -118,7 +122,7 @@ public class MessageChangeApplierTests : IDisposable
         var message = await MessageAsync();
         Assert.Equal("second", message.Text);
         Assert.Equal(T0.AddSeconds(20), message.EditedAt);
-        Assert.Equal(2, message.ChangeSeq);
+        Assert.Equal(Seq(2), message.ChangeSeq);
     }
 
     [Fact]
@@ -132,7 +136,7 @@ public class MessageChangeApplierTests : IDisposable
         var message = await MessageAsync();
         Assert.Equal("newer", message.Text);
         Assert.Equal(T0.AddSeconds(20), message.EditedAt);
-        Assert.Equal(1, message.ChangeSeq);
+        Assert.Equal(Seq(1), message.ChangeSeq);
         Assert.Empty(await PendingAsync());
     }
 
@@ -164,7 +168,7 @@ public class MessageChangeApplierTests : IDisposable
         Assert.Equal("edited", message.Text);
         Assert.Equal(T0.AddSeconds(10), message.EditedAt);
         Assert.Equal(T0.AddSeconds(20), message.UnsentAt);
-        Assert.Equal(2, message.ChangeSeq);
+        Assert.Equal(Seq(2), message.ChangeSeq);
         Assert.Empty(await PendingAsync());
     }
 
@@ -200,7 +204,7 @@ public class MessageChangeApplierTests : IDisposable
         var message = await MessageAsync();
         Assert.Equal(T0.AddSeconds(10), message.UnsentAt);
         Assert.Equal("original", message.Text);
-        Assert.Equal(1, message.ChangeSeq);
+        Assert.Equal(Seq(1), message.ChangeSeq);
         Assert.Empty(await PendingAsync());
     }
 
@@ -262,9 +266,50 @@ public class MessageChangeApplierTests : IDisposable
 
         Assert.Null((await MessageAsync("G1")).UnsentAt);
         Assert.Equal("original", (await MessageAsync("G2")).Text);
-        Assert.Equal(1, (await MessageAsync("G1")).ChangeSeq);
-        Assert.Equal(1, (await MessageAsync("G2")).ChangeSeq);
-        Assert.Equal(2, (await MessageAsync("G2", "m2")).ChangeSeq);
+        Assert.Equal(Seq(1), (await MessageAsync("G1")).ChangeSeq);
+        Assert.Equal(Seq(1), (await MessageAsync("G2")).ChangeSeq);
+        Assert.Equal(Seq(2), (await MessageAsync("G2", "m2")).ChangeSeq);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task ChangeSeq_AfterNewestChangesAreDeleted_IsNotReused(int newChanges)
+    {
+        // 保留期清除或刪除歷史訊息會帶走流水號最大的那幾則。號碼若因此倒退，
+        // 手上還拿著舊起點的頁面就會漏掉之後的變更
+        for (var i = 1; i <= 3; i++)
+        {
+            await AddMessageAsync(lineMessageId: $"old{i}");
+            await SubmitAsync(Unsend(lineMessageId: $"old{i}"));
+        }
+        var cursor = (await MessageAsync(lineMessageId: "old3")).ChangeSeq;
+        await _dbContext.GroupMessages.ExecuteDeleteAsync();
+
+        _clock.Now = T0.AddHours(1);
+        for (var i = 1; i <= newChanges; i++)
+        {
+            await AddMessageAsync(lineMessageId: $"new{i}");
+            await SubmitAsync(Unsend(lineMessageId: $"new{i}"));
+        }
+
+        var sequences = await _dbContext.GroupMessages.OrderBy(m => m.Id).Select(m => m.ChangeSeq).ToListAsync();
+        Assert.Equal(newChanges, sequences.Distinct().Count());
+        Assert.All(sequences, seq => Assert.True(seq > cursor, $"{seq} 應大於 {cursor}"));
+    }
+
+    [Fact]
+    public async Task ChangeSeq_ClockMovedBack_StillIncreases()
+    {
+        await AddMessageAsync();
+        await AddMessageAsync(lineMessageId: "m2");
+        await SubmitAsync(Unsend());
+
+        _clock.Now = T0.AddDays(-1);
+        await SubmitAsync(Unsend(lineMessageId: "m2"));
+
+        Assert.Equal(Seq(2), (await MessageAsync(lineMessageId: "m2")).ChangeSeq);
     }
 
     [Fact]

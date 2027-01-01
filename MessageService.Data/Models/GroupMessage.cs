@@ -25,7 +25,8 @@ public class GroupMessage
     public DateTimeOffset? EditedAt { get; set; }
 
     /// <summary>這則訊息最近一次變更在該群組內的流水號，讓開著的頁面只取變更過的訊息。
-    /// 用流水號而不用時間：主機時鐘被往回校正時，新變更的時間會比舊的還早。</summary>
+    /// 只增不減：以變更當下的毫秒時間為底，不大於群組現有最大值時用最大值加一，
+    /// 主機時鐘被往回校正也不會倒退。</summary>
     public long? ChangeSeq { get; set; }
 
     public MessageContent? Content { get; set; }

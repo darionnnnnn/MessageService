@@ -21,7 +21,7 @@ MessageService.sln
 **其他文件**：[docs/DEPLOYMENT-GUIDE.md](docs/DEPLOYMENT-GUIDE.md)（從零上線的部署操作手冊：IIS、SQL Server／SQLite、LINE 設定，第一次接觸本專案的人從這份開始）、
 [docs/LINE-BOT-SETUP.md](docs/LINE-BOT-SETUP.md)（建立 Bot 與串接的逐步操作、疑難排解）、
 [docs/DEPLOYMENT-MODES.md](docs/DEPLOYMENT-MODES.md)（五種部署角色：架構與能力矩陣）、
-[docs/SETTINGS.md](docs/SETTINGS.md)（全部設定的用途、預設值與生效時機）、
+[docs/SETTINGS.md](docs/SETTINGS.md)（有預設值、一般不用填的進階設定）、
 [docs/ENCRYPTION.md](docs/ENCRYPTION.md)（應用層欄位加密：範圍、金鑰設定、搜尋限制）。
 檢視端歷次改版的設計決策理由與放棄的替代方案是修改歷程，見
 [docs/history/WEB-UI-DESIGN-NOTES.md](docs/history/WEB-UI-DESIGN-NOTES.md)。
@@ -195,6 +195,7 @@ dotnet user-secrets set "Line:ChannelAccessToken" "<你的 access token>"
 | `GET /api/groups` | 同上但不帶已讀基準（未讀數一律 0） |
 | `GET /api/groups/{groupId}` | 單一群組，供前端在名稱／頭貼尚未定案時追查，不必整份重取。未讀固定 0、預覽固定 null，其餘欄位與清單一致（含成員數的同一套回退規則）；群組不存在回 404，已有列但還沒有任何訊息回 200 |
 | `GET /api/groups/{groupId}/messages?days=` / `?beforeId=&days=` / `?afterId=` / `?aroundId=&days=` | 初載 / 往前加載 / 輪詢新訊息 / 以指定訊息為錨點開前後視窗（搜尋結果跳轉用），回應已套用遮蔽與隱藏；單次視窗最多回 500 筆並附 `Truncated` 旗標，避免單一沉寂期特長的群組一次撈出過量資料。**游標契約**：`OldestId` 與 `LatestId` 一律是「未過濾集合」的最小／最大 Id，`Truncated` 也依未過濾集合判定——前端拿它們當下一次的游標，用「畫面上第一則／最後一則」的 id 會在整批被隱藏濾光時推不動游標（「載入更早」永遠沒反應、輪詢每三秒重撈同一批）。整頁被濾光而資料庫還有更多時，同一次請求內續撈到至少一則可見或用盡，迭代上限 5 次；`days=` 初載不續撈（前端本來就有擴大天數視窗的處理）。`aroundId` 指向的訊息被隱藏時回 404 |
+| `GET /api/groups/{groupId}/messages/changes?since=` | 已開啟的頁面取得收回與編輯。`since` 帶上次回應的 `changeCursor`（訊息清單的初載也會給），依流水號一次最多 200 筆；回 `messages`（已套用遮蔽）、`removedIds`（編輯後符合隱藏規則、要從畫面拿掉的）與新的 `changeCursor` |
 | `GET /api/groups/{groupId}/members/resolved?ids=` | 就地補齊訊息列的成員名稱與頭貼。`ids` 逗號分隔、上限 200 個（超過或空值回 400），回 `[{userId, displayName, pictureUrl, avatarIcon, profileResolved}]`；解析規則與訊息 DTO 共用同一段邏輯，匿名模式回代號不洩真名，且只對確實在群組裡的成員指派代號（`ids` 是外部輸入，不能拿它建立永久代號列） |
 | `DELETE /api/groups/{groupId}/messages` | 刪除該群組的全部歷史訊息（附檔靠 CASCADE 一併刪除）。群組列、名稱／頭貼快取、成員、匿名代號、遮蔽與高亮規則都保留；訊息指標重算後（全刪光即為 null）群組不再出現在清單，直到有新訊息。回 200 帶刪除的訊息筆數（DTO 其餘欄位固定 0），群組不存在回 404 |
 | `DELETE /api/groups/{groupId}` | 刪除整個群組：訊息、成員快取、匿名代號，以及三張裸 GroupId 規則表中屬於該群組的列（見下方資料表說明），最後刪 `Groups`（頭貼靠 CASCADE）。**`UserAliases` 與關鍵字本體不動**。bot 仍在該 LINE 群組時，下一則訊息會重建群組列，等同重置而非永久移除 |
@@ -301,6 +302,11 @@ dotnet user-secrets set "Line:ChannelAccessToken" "<你的 access token>"
 | PackageId | nvarchar(max), null | 貼圖包識別碼（同上；渲染現已改走 `MessageContents`，`StickerId` 只在下載時用來組 CDN 網址，一併保存供未來使用） |
 | EventTimestamp | datetimeoffset | LINE 事件時間 |
 | ReceivedAt | datetimeoffset | 收錄端收到時間 |
+| UnsentAt | datetimeoffset, null | 收回時間。**已收回的訊息仍保留內容**，要排除得自己看這一欄 |
+| EditedAt | datetimeoffset, null | 最近一次編輯的時間；`Text` 已是編輯後的內容 |
+| ChangeSeq | bigint, null | 最近一次收回或編輯的流水號，在同一群組內只增不減；有 `(GroupId, ChangeSeq)` 複合索引 |
+
+**PendingMessageChanges**：還沒套用到訊息上的收回與編輯，每則訊息每種變更最多一列（`GroupId`＋`LineMessageId`＋`Kind` 唯一）。LINE 可能先送來收回、後送來原訊息，所以先存這裡，原訊息到了再套用並刪除；等不到原訊息的在 30 天後由每日清理刪除。編輯的文字與 `GroupMessages.Text` 一樣加密。
 
 **MessageContents**（1:1 對 GroupMessages，ON DELETE CASCADE）
 
@@ -327,7 +333,7 @@ dotnet user-secrets set "Line:ChannelAccessToken" "<你的 access token>"
 尚未下載完成的內容**沒有這一列**（不是 `Content` 為 null）；下載失敗時
 `DbContentWorkSource.FailAsync` 會把列刪掉，不留殘骸。blob 獨立一表的理由見「設計決策備忘」。
 
-**Groups** / **GroupMembers**：收錄端背景快取的群組名稱、成員顯示名稱與頭貼（7 天 TTL，來源是 LINE 的 group summary / member profile API），檢視端用來把 GroupId/UserId 轉成人看得懂的名稱。快取失敗時 fallback 顯示原始 ID；`ProfileCache:FailureRetryAfter`（預設 10 分鐘）冷卻期內失敗不會重複呼叫 LINE API。刷新寫入時名稱為空不覆寫既有值、`PictureUrl` 為空則刪掉圖檔並清中繼欄位；「有來源網址但圖檔尚未成功下載」視為過期（不看舊圖還在不在），由背景補刷（`ProfileCache:BackfillIntervalMinutes`）週期性撿回。`Groups.MemberCount`（`int`, null）存 LINE group members count API 回傳的群組真實人數，與 group summary 同一次刷新取得；為 null（尚未抓取或抓取失敗）時側欄改用已快取的發言成員數。加密開啟時群組名稱/顯示名稱/頭貼 URL 同樣走 `ENC2:` 整值加密。檢視端也會寫這張表：`Groups.LastMessageId` 指向的訊息若被保留期清除刪掉，`GroupsController.RecoverDriftedLastMessageAsync` 會即時查回目前真正的最後一則並修正這一列（見 `docs/DEPLOYMENT-GUIDE.md` 的 Viewer 帳號權限說明）。
+**Groups** / **GroupMembers**：收錄端背景快取的群組名稱、成員顯示名稱與頭貼（7 天 TTL，來源是 LINE 的 group summary / member profile API），檢視端用來把 GroupId/UserId 轉成人看得懂的名稱。快取失敗時 fallback 顯示原始 ID；`ProfileCache:FailureRetryAfter`（預設 10 分鐘）冷卻期內失敗不會重複呼叫 LINE API。刷新寫入時名稱為空不覆寫既有值、`PictureUrl` 為空則刪掉圖檔並清中繼欄位；「有來源網址但圖檔尚未成功下載」視為過期（不看舊圖還在不在），由背景補刷（`ProfileCache:BackfillIntervalMinutes`）週期性撿回。`Groups.MemberCount`（`int`, null）存 LINE group members count API 回傳的群組真實人數，與 group summary 同一次刷新取得；為 null（尚未抓取或抓取失敗）時側欄改用已快取的發言成員數。加密開啟時群組名稱/顯示名稱/頭貼 URL 同樣走 `ENC2:` 整值加密。檢視端也會寫這張表：`Groups.LastMessageId` 指向的訊息若被保留期清除刪掉，`GroupsController.RecoverDriftedLastMessageAsync` 會即時查回目前真正的最後一則並修正這一列（所以獨立 `Viewer` 的登入也要能寫入，見 [docs/DEPLOYMENT-GUIDE.md](docs/DEPLOYMENT-GUIDE.md#資料表啟動時自動建立)）。
 
 兩張表的頭貼快取欄位相同（來源 URL 與圖檔本體都存，理由見「設計決策備忘」）：
 
@@ -432,4 +438,4 @@ node --test MessageService.Web.Tests/ClientScripts/rules.test.js
 - **部署與診斷**：部署模式後綴檔判別（恰一份/衝突/與鍵不一致擋啟動/未知後綴忽略）、記憶體環形緩衝與 `/proxy-admin/errors`、`/edge-admin` 三分頁（設定表單行為不變、錯誤排查三區塊、四網域連線測試含 EdgeProxy 拓撲的 host 標示、每列的實際請求網址與解析 IP、失敗寫 log、表單 action 與轉址帶 `PathBase` 前綴）、outbound 失敗分類器（401/403/DNS/路由不可達/逾時/取消逐類）、outbound 目標 DNS 解析（TTL 快取、失敗也快取、IPv4 排前）、outbound 失敗 log 帶目標（webhook 轉發/心跳/outbox 推送帶網址，LINE 轉發另帶 IP）、空 token 守門與節流、Null 佇列首次丟棄警告、proxy 設定熱讀
 - **檢視相關**：Groups/Messages API（分頁游標、hasMore、空視窗仍回 latestId、沉寂期長於視窗仍能翻頁、遮蔽套用、視窗上限 500 筆與 `Truncated` 旗標、`aroundId` 雙段查詢〔錨點在群組最舊訊息時另一側不借用未用完額度、兩側都不足半窗不截斷〕、側欄未讀數〔依 POST body 基準計數、上限 100、缺 body 視為 0、值型別錯誤回 400〕、側欄 Groups 指標漂移回退並順手修正、`profileResolved` 旗標在四種顯示模式與圖檔待下載時的語意、成員解析端點〔形狀、上限 200、與訊息 DTO 解析一致、匿名不洩真名、未知 id 不指派代號〕、群組照片不受顯示模式閘門而成員頭貼受限、空圖檔 404、304 帶 ETag）、訊息搜尋（文字/名稱各自 50 筆配額獨立生效）、內容串流（200/206/304/416/malformed Range、無 Range 直讀、XSS 白名單 MIME 判定、RFC5987 檔名編碼、ETag 產生與 `If-None-Match` 命中）、Settings API（CRUD、群組範圍替換、單列設定被刪後補建、保留天數驗證範圍、PII 遮蔽開關讀寫）、`/api/users`（Anonymous 模式回代號不觸發新指派、其他模式回真實姓名）、`MaskingService`/`MaskingRuleSet`（含名稱遮蔽邊界情況、四種台灣個資 regex 含 CJK 緊鄰英數字元的真實場景）、IP 白名單 middleware（允許/拒絕/空白名單/CIDR，檢視端與 ingest 端各自獨立設定）、加密端到端（開啟加密後整個請求生命週期的文字與 blob 加解密、Range 請求跨分塊邊界）
 
-測試都使用 SQLite（in-memory 或暫存檔），Web 端整合測試用 `IStartupFilter` 在 TestServer 補一個固定來源 IP（TestServer 的請求沒有真正 TCP 連線，`Connection.RemoteIpAddress` 預設是 null）。
+測試使用 SQLite（in-memory 或暫存檔）；`SqlServer/` 下的整合測試另接真的 SQL Server，由 GitHub Actions 執行，本機沒設定連線時略過。Web 端整合測試用 `IStartupFilter` 在 TestServer 補一個固定來源 IP（TestServer 的請求沒有真正 TCP 連線，`Connection.RemoteIpAddress` 預設是 null）。

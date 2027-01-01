@@ -1542,7 +1542,7 @@
         group.appendChild(bubbleRow);
         row.appendChild(group);
 
-        if (message.content && !message.isUnsent && isDownloadInProgress(message.content.downloadStatus)) {
+        if (message.content && isDownloadInProgress(message.content.downloadStatus)) {
             state.pendingContentIds.add(message.content.id);
         }
 
@@ -1778,6 +1778,11 @@
 
         const pendingEl = els.messageList.querySelector(`.msg-pending[data-content-id="${status.contentId}"]`);
         if (!pendingEl) {
+            // 抓取途中被收回的已換成占位文字；LINE 仍可能把內容傳完，這時要換成媒體
+            const unsentRow = message?.isUnsent && findMessageRow(message.id);
+            if (unsentRow) {
+                keepReadingPosition(() => updateMessageRow(unsentRow, message, false, true));
+            }
             return;
         }
         let replacement;
@@ -1822,7 +1827,7 @@
         }
 
         if (message.content) {
-            if (!message.isUnsent && isDownloadInProgress(message.content.downloadStatus)) {
+            if (isDownloadInProgress(message.content.downloadStatus)) {
                 state.pendingContentIds.add(message.content.id);
             } else {
                 state.pendingContentIds.delete(message.content.id);
@@ -2868,7 +2873,7 @@
         }
         changes.removedIds.forEach(removeChangedMessage);
         changes.messages.forEach(applyChangedMessage);
-        // 群組訊息被清空後流水號重新起算，回應值可能比原本小
+        // 有變更的訊息都被清空後伺服器會回 0，比原本小也照樣採用
         state.changeCursor = changes.changeCursor;
         return true;
     }

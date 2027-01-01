@@ -457,18 +457,21 @@ public class DeploymentModeTests : IDisposable
         var submitted = await client.PostAsJsonAsync("/api/ingest/events", SampleEnvelope());
         Assert.Equal(HttpStatusCode.OK, submitted.StatusCode);
 
+        using var scope = factory.Services.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
+        var applied = new List<GroupMessage>();
         for (var i = 0; i < 2; i++)
         {
             var response = await PostSideEventAsync(client, SideEventBody);
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             Assert.Equal("""{"result":"applied"}""", await response.Content.ReadAsStringAsync());
+            applied.Add(await dbContext.GroupMessages.AsNoTracking().SingleAsync());
         }
 
-        using var scope = factory.Services.CreateScope();
-        var dbContext = scope.ServiceProvider.GetRequiredService<MessageDbContext>();
-        var message = await dbContext.GroupMessages.SingleAsync();
-        Assert.NotNull(message.UnsentAt);
-        Assert.Equal(1, message.ChangeSeq);
+        Assert.NotNull(applied[0].UnsentAt);
+        // 重送不算新的變更，流水號不前進
+        Assert.NotNull(applied[0].ChangeSeq);
+        Assert.Equal(applied[0].ChangeSeq, applied[1].ChangeSeq);
     }
 
     [Fact]

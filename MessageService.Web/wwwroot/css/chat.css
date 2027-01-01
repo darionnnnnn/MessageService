@@ -1527,6 +1527,8 @@ html.highlight-flowing .bubble.highlighted:not(.sticker) {
 }
 
 .merged-names {
+    /* 寬度不夠時先縮名稱，否則中文關鍵字會被擠成一字一行 */
+    flex-shrink: 9999;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1648,8 +1650,9 @@ html.highlight-flowing .bubble.highlighted:not(.sticker) {
     white-space: nowrap;
 }
 
-/* 貼圖泡泡是透明底，占位灰字直接落在聊天底色上看不清 */
-.bubble.sticker .msg-unsent-placeholder {
+/* 貼圖泡泡是透明底，占位灰字與載入失敗的「(貼圖)」直接落在聊天底色上看不清 */
+.bubble.sticker .msg-unsent-placeholder,
+.bubble.sticker.unsent > div:not([class]) {
     padding: 0 .25em;
     border-radius: .25em;
     background: #fff;

@@ -10,6 +10,7 @@ namespace MessageService.Services;
 public class RetentionCleanupService(
     IServiceScopeFactory scopeFactory,
     IOptions<RetentionOptions> options,
+    TimeProvider timeProvider,
     ILogger<RetentionCleanupService> logger) : BackgroundService
 {
     /// <summary>一次刪除的筆數上限——保留期到期時可能一次要清掉數十萬列，含 CASCADE 帶走的
@@ -81,7 +82,7 @@ public class RetentionCleanupService(
                 storedRetentionDays, ViewerSettings.MaxRetentionDays, retentionDays);
         }
 
-        var cutoff = DateTimeOffset.UtcNow.AddDays(-retentionDays);
+        var cutoff = timeProvider.GetUtcNow().AddDays(-retentionDays);
 
         await ApplyPendingChangesAsync(changeApplier, cancellationToken);
 
@@ -170,7 +171,7 @@ public class RetentionCleanupService(
     {
         try
         {
-            var cutoff = DateTimeOffset.UtcNow.AddDays(-PendingMessageChange.KeepDays);
+            var cutoff = timeProvider.GetUtcNow().AddDays(-PendingMessageChange.KeepDays);
             await dbContext.PendingMessageChanges
                 .Where(p => p.ReceivedAt < cutoff)
                 .ExecuteDeleteAsync(cancellationToken);

@@ -57,6 +57,7 @@ $bytes = New-Object byte[] 32
 | 欄位 | 加密 |
 |---|---|
 | `GroupMessages.Text`（訊息內文） | ✓ |
+| `PendingMessageChanges.Text`（還沒套用的編輯內容） | ✓ |
 | `MessageContentBlobs.Content`（圖片/影片/語音/檔案本體） | ✓（分塊加密，見下） |
 | `MessageContents.FileName` | ✓ |
 | `Groups.GroupName` / `PictureUrl` | ✓ |
