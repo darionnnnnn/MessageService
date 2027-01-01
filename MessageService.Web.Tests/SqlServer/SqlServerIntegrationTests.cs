@@ -177,14 +177,17 @@ public class SqlServerIntegrationTests : IDisposable
         var changes = await client.GetFromJsonAsync<MessageChangesDto>($"{url}?since=0");
         Assert.Equal(["第二則", "編輯後"], changes!.Messages.Select(m => m.Text));
         Assert.Equal([(true, false), (false, true)], changes.Messages.Select(m => (m.IsUnsent, m.IsEdited)));
-        Assert.Equal(2, changes.ChangeCursor);
+        var latest = await dbContext.GroupMessages
+            .Where(m => m.LineMessageId == "m-c1").Select(m => m.ChangeSeq).SingleAsync();
+        Assert.NotNull(latest);
+        Assert.Equal(latest, changes.ChangeCursor);
 
         var next = await client.GetFromJsonAsync<MessageChangesDto>($"{url}?since={changes.ChangeCursor}");
         Assert.Equal("編輯後", Assert.Single(next!.Messages).Text);
-        Assert.Equal(2, next.ChangeCursor);
+        Assert.Equal(latest, next.ChangeCursor);
 
         var page = await client.GetFromJsonAsync<MessagesPageDto>($"/api/groups/{GroupId}/messages");
-        Assert.Equal(2, page!.ChangeCursor);
+        Assert.Equal(latest, page!.ChangeCursor);
     }
 
     private static MessageChangeApplier CreateApplier(MessageDbContext dbContext) =>
