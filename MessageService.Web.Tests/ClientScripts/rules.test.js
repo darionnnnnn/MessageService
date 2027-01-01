@@ -344,3 +344,70 @@ test('合併：單則命中後被中斷，退回普通訊息列（不是只有�
     assert.deepStrictEqual(groups[0].messages.map(m => m.id), [3, 4]);
     assert.strictEqual(ops.filter(o => o.type === 'message').length, 2, '第 1 則與第 2 則都是普通列');
 });
+
+// === 收回與編輯 ===
+
+test('狀態文字：收回與編輯各有標示，兩者都有只顯示已刪除', () => {
+    assert.strictEqual(rules.messageStatusLabel({ isUnsent: true, isEdited: false }), '(已刪除)');
+    assert.strictEqual(rules.messageStatusLabel({ isUnsent: false, isEdited: true }), '(已編輯)');
+    assert.strictEqual(rules.messageStatusLabel({ isUnsent: true, isEdited: true }), '(已刪除)');
+});
+
+test('狀態文字：沒有收回也沒有編輯回 null', () => {
+    assert.strictEqual(rules.messageStatusLabel({ isUnsent: false, isEdited: false }), null);
+});
+
+test('占位文字：下載完成前就收回的媒體依類型顯示', () => {
+    const unsent = (messageType, downloadStatus) => rules.unsentMediaPlaceholder({
+        messageType,
+        isUnsent: true,
+        content: downloadStatus ? { downloadStatus } : null
+    });
+    assert.strictEqual(unsent('image', 'Pending'), '[圖片]');
+    assert.strictEqual(unsent('video', 'Downloading'), '[影片]');
+    assert.strictEqual(unsent('audio', 'Failed'), '[語音訊息]');
+    assert.strictEqual(unsent('file', null), '[檔案]');
+    assert.strictEqual(unsent('sticker', null), '[貼圖]');
+    assert.strictEqual(unsent('location', null), '[訊息]');
+});
+
+test('占位文字：沒收回、文字訊息、已下載完成都不用占位', () => {
+    const pending = { downloadStatus: 'Pending' };
+    assert.strictEqual(rules.unsentMediaPlaceholder(
+        { messageType: 'image', isUnsent: false, content: pending }), null);
+    assert.strictEqual(rules.unsentMediaPlaceholder({ messageType: 'text', isUnsent: true }), null);
+    assert.strictEqual(rules.unsentMediaPlaceholder(
+        { messageType: 'image', isUnsent: true, content: { downloadStatus: 'Completed' } }), null);
+});
+
+test('合併列標記：計算已收回的則數', () => {
+    assert.strictEqual(rules.mergedUnsentLabel(
+        [{ isUnsent: true }, { isUnsent: false }, { isUnsent: true }]), '（2 則已刪除）');
+});
+
+test('合併列標記：沒有收回回 null', () => {
+    assert.strictEqual(rules.mergedUnsentLabel([{ isUnsent: false }, { isUnsent: false }]), null);
+});
+
+test('尾端移除：拿掉指定訊息、senderId 歸零，原物件不變', () => {
+    const tail = { dateKey: 'd', senderId: 'U1', mergeKeyword: '+1', groupMessages: [{ id: 1 }, { id: 2 }] };
+    const next = rules.removeFromTail(tail, 1);
+    assert.deepStrictEqual(next, { dateKey: 'd', senderId: null, mergeKeyword: '+1', groupMessages: [{ id: 2 }] });
+    assert.strictEqual(tail.senderId, 'U1');
+    assert.strictEqual(tail.groupMessages.length, 2);
+});
+
+test('尾端移除：清空後合併關鍵字歸零，下一則不會接回被移除的訊息', () => {
+    const first = rules.planMessageRows(mergeRuleSet, [msg(1, '前一則', 'U1'), msg(2, 'AA+1', 'U1')], 'G1', null);
+    const tail = rules.removeFromTail(first.tail, 2);
+    assert.strictEqual(tail.mergeKeyword, null);
+    assert.deepStrictEqual(rules.flushTail(tail).operations, []);
+
+    const next = rules.planMessageRows(mergeRuleSet, [msg(3, '下一則', 'U1')], 'G1', tail);
+    assert.deepStrictEqual(next.operations.map(o => o.message.id), [3]);
+    assert.strictEqual(next.operations[0].showAvatarAndName, true);
+});
+
+test('尾端移除：沒有接續狀態回 null', () => {
+    assert.strictEqual(rules.removeFromTail(null, 1), null);
+});

@@ -1496,7 +1496,8 @@ html.highlight-flowing .bubble.highlighted:not(.sticker) {
     align-items: center;
     gap: .5em;
     width: fit-content;
-    max-width: 100%;
+    /* 左邊距也佔寬度，不扣掉的話窄螢幕會水平超出 */
+    max-width: calc(100% - 3.2em);
     margin: .25em 0 .25em 3.2em;
     padding: .35em .8em;
     border: 1px solid var(--bs-border-color, #dee2e6);
@@ -1594,4 +1595,62 @@ html.highlight-flowing .bubble.highlighted:not(.sticker) {
     color: var(--bs-secondary-color, #6c757d);
     font-size: .8em;
     white-space: nowrap;
+}
+
+/* === 收回與編輯 === */
+.bubble.unsent,
+.bubble.unsent a,
+.merged-card-body.unsent,
+.merged-card-body.unsent a {
+    color: #666666;
+}
+
+.unsent img,
+.unsent video,
+.unsent audio,
+.unsent .msg-file > span {
+    opacity: .5;
+}
+
+/* 內文是區塊元素，不改成行內的話標記會掉到下一行，而不是接在文字後面。
+   文字內文沒有 class，用 :not([class]) 避開有自己排版的媒體區塊 */
+.bubble:has(> .msg-status) > div:not([class]),
+.merged-card-body:has(> .msg-status) > div:not([class]) {
+    display: inline;
+}
+
+.bubble:has(> .msg-status) > .msg-file {
+    display: inline-flex;
+}
+
+/* 自帶白底：直接落在聊天底色上（貼圖泡泡）時灰字看不清 */
+.msg-status {
+    display: inline-block;
+    flex: none;
+    padding: 0 .25em;
+    border-radius: .25em;
+    background: #fff;
+    color: #666666;
+    font-size: .85em;
+    white-space: nowrap;
+}
+
+/* 側欄與搜尋：只截原文，標記固定顯示 */
+.unsent-preview {
+    display: flex;
+    align-items: baseline;
+}
+
+.unsent-preview-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* 貼圖泡泡是透明底，占位灰字直接落在聊天底色上看不清 */
+.bubble.sticker .msg-unsent-placeholder {
+    padding: 0 .25em;
+    border-radius: .25em;
+    background: #fff;
 }

@@ -337,6 +337,54 @@
         return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
     }
 
+    // === 收回與編輯 ===
+
+    /// 訊息後面要加的狀態文字。已收回時不再標示編輯，沒有狀態回 null
+    function messageStatusLabel(message) {
+        if (message?.isUnsent) {
+            return '(已刪除)';
+        }
+        return message?.isEdited ? '(已編輯)' : null;
+    }
+
+    // 與後端 MessagePreviewFormatter 的類型標籤一致，同一則訊息在側欄與訊息區才會是同一個稱呼
+    const MEDIA_LABELS = {
+        sticker: '[貼圖]',
+        image: '[圖片]',
+        video: '[影片]',
+        audio: '[語音訊息]',
+        file: '[檔案]'
+    };
+
+    /// 媒體在下載完成前就被收回時顯示的占位文字：內容拿不到了，不該轉圈或顯示失敗
+    function unsentMediaPlaceholder(message) {
+        if (!message?.isUnsent || message.messageType === 'text'
+            || message.content?.downloadStatus === 'Completed') {
+            return null;
+        }
+        return MEDIA_LABELS[message.messageType] ?? '[訊息]';
+    }
+
+    function mergedUnsentLabel(messages) {
+        const count = messages.filter(m => m.isUnsent).length;
+        return count > 0 ? `（${count} 則已刪除）` : null;
+    }
+
+    /// 從接續狀態拿掉一則訊息，回傳新的 tail。senderId 一律歸零：
+    /// 不歸零的話同一人的下一則不會長出頭貼與名稱，會被看成是別人說的
+    function removeFromTail(tail, messageId) {
+        if (!tail) {
+            return null;
+        }
+        const groupMessages = tail.groupMessages.filter(m => m.id !== messageId);
+        return {
+            dateKey: tail.dateKey,
+            senderId: null,
+            mergeKeyword: groupMessages.length > 0 ? tail.mergeKeyword : null,
+            groupMessages
+        };
+    }
+
     return {
         LOCAL_RULES_STORAGE_KEY,
         RULE_DEFAULT_STORE_KEY,
@@ -361,6 +409,10 @@
         mergeKeywordOf,
         planMessageRows,
         flushTail,
-        dateKeyOf
+        dateKeyOf,
+        messageStatusLabel,
+        unsentMediaPlaceholder,
+        mergedUnsentLabel,
+        removeFromTail
     };
 });

@@ -117,9 +117,11 @@
         initialEmpty: false,
         // 全站規則（資料庫）與本機規則（localStorage）合併後的生效集合，形狀見 rules.js
         rules: [],
-        // 高亮重掃時要對回訊息資料，但只需要這兩個欄位——存整包訊息物件會讓長時間停在
-        // 同一個群組的工作階段一直長大（輪詢每 3 秒往裡面塞）
+        // 高亮重掃與收回／編輯要對回訊息資料。存的是渲染用的同一個物件，合併列與尾端暫存
+        // 也指向它，就地修改才不會在重畫時變回舊內容；清空清單時一併清掉
         messagesCache: new Map(),
+        // 下一輪查收回／編輯的起點；null 代表目前畫面還沒有起點，不查
+        changeCursor: null,
         groupsRefreshQueued: false
     };
 
@@ -1362,6 +1364,15 @@
     function buildContentNode(message) {
         const type = message.messageType;
 
+        const placeholder = rulesApi.unsentMediaPlaceholder(message);
+        if (placeholder) {
+            // 用 span 而不是 div：搜尋上色只掃 .bubble > div，占位文字不是訊息內容
+            const span = document.createElement('span');
+            span.className = 'msg-unsent-placeholder';
+            span.textContent = placeholder;
+            return span;
+        }
+
         if (type === 'text') {
             const div = document.createElement('div');
             appendLinkifiedText(div, message.text ?? '');
@@ -1428,6 +1439,51 @@
         }
     }
 
+    // === 收回與編輯的狀態呈現 ===
+
+    /// 狀態標記的位置與 class 只在這裡決定；可重複呼叫
+    function applyMessageStatus(container, message) {
+        container.classList.toggle('unsent', Boolean(message.isUnsent));
+        let marker = container.querySelector(':scope > .msg-status');
+        const label = rulesApi.messageStatusLabel(message);
+        if (!label) {
+            marker?.remove();
+            return;
+        }
+        if (!marker) {
+            marker = createStatusMarker('');
+            container.appendChild(marker);
+        }
+        marker.textContent = label;
+    }
+
+    function createStatusMarker(label) {
+        const marker = document.createElement('span');
+        marker.className = 'msg-status';
+        marker.textContent = label;
+        return marker;
+    }
+
+    /// 側欄預覽與搜尋摘要：原文與標記分成兩個元素，過長時只截原文
+    function fillUnsentPreview(container, content) {
+        container.classList.add('unsent-preview');
+        const text = document.createElement('span');
+        text.className = 'unsent-preview-text';
+        text.appendChild(content);
+        container.appendChild(text);
+        container.appendChild(createStatusMarker(rulesApi.messageStatusLabel({ isUnsent: true })));
+    }
+
+    function buildSenderName(message) {
+        const name = document.createElement('div');
+        name.className = 'message-sender-name';
+        name.textContent = message.displayName;
+        if (message.userId) {
+            name.title = message.userId;
+        }
+        return name;
+    }
+
     function createMessageRow(message, showAvatarAndName) {
         const row = document.createElement('div');
         row.className = 'message-row' + (showAvatarAndName ? ' show-avatar' : '');
@@ -1461,13 +1517,7 @@
         group.className = 'message-group';
 
         if (showAvatarAndName) {
-            const name = document.createElement('div');
-            name.className = 'message-sender-name';
-            name.textContent = message.displayName;
-            if (message.userId) {
-                name.title = message.userId;
-            }
-            group.appendChild(name);
+            group.appendChild(buildSenderName(message));
         }
 
         const isHigh = isHighlighted(message);
@@ -1477,6 +1527,7 @@
             + (showAvatarAndName ? ' has-tail' : '')
             + (isHigh ? ' highlighted' : '');
         bubble.appendChild(buildContentNode(message));
+        applyMessageStatus(bubble, message);
 
         // LINE 的時間戳貼在泡泡外側，不是泡泡裡面
         const time = document.createElement('span');
@@ -1491,7 +1542,7 @@
         group.appendChild(bubbleRow);
         row.appendChild(group);
 
-        if (message.content && isDownloadInProgress(message.content.downloadStatus)) {
+        if (message.content && !message.isUnsent && isDownloadInProgress(message.content.downloadStatus)) {
             state.pendingContentIds.add(message.content.id);
         }
 
@@ -1508,12 +1559,21 @@
         row.className = 'merged-row';
         row.dataset.mergeKeyword = op.keyword;
         row.dataset.dateKey = op.dateKey;
+        fillMergedRow(row, op);
+
+        row.title = '點擊展開';
+        row.addEventListener('click', () => openMergedModal(row.mergedOp));
+        return row;
+    }
+
+    /// 合併列的內容。建立與收回／編輯後的更新共用；op 掛在列上，點開時才拿得到目前的成員
+    function fillMergedRow(row, op) {
+        row.mergedOp = op;
         row.dataset.messageIds = op.messages.map(m => m.id).join(',');
+        row.textContent = '';
 
         // 任一成員命中高亮，整列就發光——不然被合併起來的重要訊息會失去提示
-        if (op.messages.some(m => isHighlighted(m))) {
-            row.classList.add('highlighted');
-        }
+        row.classList.toggle('highlighted', op.messages.some(m => isHighlighted(m)));
 
         const keywordEl = document.createElement('span');
         keywordEl.className = 'merged-keyword';
@@ -1524,6 +1584,11 @@
         countEl.className = 'merged-count';
         countEl.textContent = `${op.messages.length} 則`;
         row.appendChild(countEl);
+
+        const unsentLabel = rulesApi.mergedUnsentLabel(op.messages);
+        if (unsentLabel) {
+            row.appendChild(createStatusMarker(unsentLabel));
+        }
 
         const names = [];
         for (const m of op.messages) {
@@ -1542,10 +1607,6 @@
         timeEl.className = 'msg-time';
         timeEl.textContent = formatTime(op.messages[op.messages.length - 1].eventTimestamp);
         row.appendChild(timeEl);
-
-        row.title = '點擊展開';
-        row.addEventListener('click', () => openMergedModal(op));
-        return row;
     }
 
     /// 展開合併列：並排顯示，一次盡量多則，方便逐則確認
@@ -1585,6 +1646,7 @@
             const body = document.createElement('div');
             body.className = 'merged-card-body';
             body.appendChild(buildContentNode(message));
+            applyMessageStatus(body, message);
             card.appendChild(body);
 
             els.mergedModalBody.appendChild(card);
@@ -1604,17 +1666,7 @@
     }
 
     function cacheMessage(message) {
-        state.messagesCache.set(message.id, {
-            text: message.text,
-            userId: message.userId,
-            messageType: message.messageType,
-            eventTimestamp: message.eventTimestamp,
-            displayName: message.displayName,
-            pictureUrl: message.pictureUrl,
-            avatarIcon: message.avatarIcon,
-            stickerId: message.stickerId,
-            content: message.content
-        });
+        state.messagesCache.set(message.id, message);
         if (message.userId && message.profileResolved === false) {
             state.pendingMemberIds.add(message.userId);
         }
@@ -1651,10 +1703,15 @@
         const planned = rulesApi.planMessageRows(state.rules, messages, state.groupId, state.appendTail);
         renderOperations(planned.operations, list, animate);
 
-        // 尾端那一組（可能只有一則、也可能是還在累積的合併列）先畫出來，
-        // 下一批進來時會先撤掉再重畫，使用者看到的是計數持續累加
-        const flushed = rulesApi.flushTail(planned.tail);
-        state.appendTail = planned.tail;
+        renderTail(planned.tail, animate);
+    }
+
+    /// 尾端那一組（可能只有一則、也可能是還在累積的合併列）先畫出來，
+    /// 下一批進來時會先撤掉再重畫，使用者看到的是計數持續累加
+    function renderTail(tail, animate) {
+        const list = els.messageList;
+        const flushed = rulesApi.flushTail(tail);
+        state.appendTail = tail;
         state.trailingPendingCount = flushed.operations.length;
         renderOperations(flushed.operations, list, animate);
 
@@ -1713,15 +1770,27 @@
     }
 
     function updateContentNode(status) {
+        // 快取物件要跟著更新：之後收回時靠它判斷內容是否已經下載完
+        const message = [...state.messagesCache.values()].find(m => m.content?.id === status.contentId);
+        if (message) {
+            message.content.downloadStatus = status.downloadStatus;
+        }
+
         const pendingEl = els.messageList.querySelector(`.msg-pending[data-content-id="${status.contentId}"]`);
         if (!pendingEl) {
             return;
         }
-        const replacement = status.downloadStatus === 'Completed'
-            ? buildReadyContentNode(pendingEl.dataset.messageType, status.contentId, pendingEl.dataset.fileName)
-            : (pendingEl.dataset.messageType === 'sticker' 
-                ? buildStickerFallbackNode({ text: '(貼圖)' }) 
-                : buildFailedNode());
+        let replacement;
+        if (status.downloadStatus === 'Completed') {
+            replacement = buildReadyContentNode(
+                pendingEl.dataset.messageType, status.contentId, pendingEl.dataset.fileName);
+        } else if (message?.isUnsent) {
+            replacement = buildContentNode(message);
+        } else {
+            replacement = pendingEl.dataset.messageType === 'sticker'
+                ? buildStickerFallbackNode({ text: '(貼圖)' })
+                : buildFailedNode();
+        }
         pendingEl.replaceWith(replacement);
 
         // 「內容抓取中…」換成真實媒體是非同步撐高列表的另一條路徑：
@@ -1733,6 +1802,196 @@
             }
         }
         repinToBottomIfFollowing();
+    }
+
+    // === 收回與編輯的即時更新 ===
+
+    function applyChangedMessage(incoming) {
+        const message = state.messagesCache.get(incoming.id);
+        if (!message) {
+            return;
+        }
+        // 後端每輪會重送最後一筆，畫面相關欄位沒變就不能動 DOM，否則選取的文字與播放中的媒體會閃動
+        const textChanged = message.text !== incoming.text;
+        const contentChanged = message.isUnsent !== incoming.isUnsent
+            || message.content?.downloadStatus !== incoming.content?.downloadStatus;
+        const changed = textChanged || contentChanged || message.isEdited !== incoming.isEdited;
+        Object.assign(message, incoming);
+        if (!changed) {
+            return;
+        }
+
+        if (message.content) {
+            if (!message.isUnsent && isDownloadInProgress(message.content.downloadStatus)) {
+                state.pendingContentIds.add(message.content.id);
+            } else {
+                state.pendingContentIds.delete(message.content.id);
+            }
+        }
+
+        if (textChanged) {
+            releaseStaleTail(message.userId);
+        }
+
+        keepReadingPosition(() => {
+            const row = findMessageRow(message.id);
+            if (row) {
+                updateMessageRow(row, message, textChanged, contentChanged);
+                return;
+            }
+            const merged = findMergedRow(message.id);
+            if (merged) {
+                fillMergedRow(merged, merged.mergedOp);
+            }
+        });
+    }
+
+    /// 尾端只剩一則且已不命中合併關鍵字時放掉暫存，否則下一則命中的訊息會把它併進合併列而看不到內容。
+    /// 畫面上那一列本來就是一般列，留著不動
+    function releaseStaleTail(senderId) {
+        const tail = state.appendTail;
+        if (tail?.groupMessages.length !== 1
+            || rulesApi.mergeKeywordOf(state.rules, tail.groupMessages[0], state.groupId) === tail.mergeKeyword) {
+            return;
+        }
+        state.appendTail = { ...tail, senderId, mergeKeyword: null, groupMessages: [] };
+        state.trailingPendingCount = 0;
+    }
+
+    function updateMessageRow(row, message, textChanged, contentChanged) {
+        const bubble = row.querySelector('.bubble');
+        const contentNode = bubble.firstElementChild;
+        // 已經顯示的媒體不重建也不搬動，否則播放中的影片會中斷
+        const rebuild = message.messageType === 'text'
+            ? textChanged
+            : contentChanged && !contentNode.matches('img, video, audio, .msg-file');
+        if (rebuild) {
+            contentNode.replaceWith(buildContentNode(message));
+            watchMediaForRepin(bubble);
+        }
+        applyMessageStatus(bubble, message);
+        bubble.classList.toggle('highlighted', isHighlighted(message));
+    }
+
+    function removeChangedMessage(messageId) {
+        const message = state.messagesCache.get(messageId);
+        if (!message) {
+            return;
+        }
+        state.messagesCache.delete(messageId);
+        if (message.content) {
+            state.pendingContentIds.delete(message.content.id);
+        }
+
+        keepReadingPosition(() => {
+            removeFromList(messageId);
+            removeEmptyDateSeparators();
+        });
+    }
+
+    function removeFromList(messageId) {
+        // 尾端那一組下次會照接續狀態重畫，只刪畫面上的列會被畫回來
+        if (state.appendTail?.groupMessages.some(m => m.id === messageId)) {
+            removeTrailingPendingGroup();
+            renderTail(rulesApi.removeFromTail(state.appendTail, messageId), false);
+            releaseStaleTail(null);
+            return;
+        }
+        const merged = findMergedRow(messageId);
+        if (merged) {
+            removeFromMergedRow(merged, messageId);
+            return;
+        }
+        removeMessageRow(messageId);
+    }
+
+    function removeEmptyDateSeparators() {
+        for (const separator of els.messageList.querySelectorAll(':scope > .date-separator')) {
+            const next = separator.nextElementSibling;
+            if (next && !next.classList.contains('date-separator')) {
+                continue;
+            }
+            // 拿掉最後一條時接續狀態也要忘掉日期，否則同一天的下一則不會長出分隔線
+            if (!next && state.appendTail) {
+                state.appendTail = { ...state.appendTail, dateKey: null };
+            }
+            separator.remove();
+        }
+    }
+
+    function findMessageRow(messageId) {
+        return els.messageList.querySelector(`.message-row[data-message-id="${messageId}"]`);
+    }
+
+    function findMergedRow(messageId) {
+        return [...els.messageList.querySelectorAll('.merged-row')]
+            .find(row => row.mergedOp.messages.some(m => m.id === messageId));
+    }
+
+    function removeFromMergedRow(row, messageId) {
+        const messages = row.mergedOp.messages.filter(m => m.id !== messageId);
+        if (messages.length >= 2) {
+            fillMergedRow(row, { ...row.mergedOp, messages });
+        } else if (messages.length === 1) {
+            const single = createMessageRow(messages[0], true);
+            row.replaceWith(single);
+            if (row.dataset.repinObserved) {
+                single.dataset.repinObserved = '1';
+                observeRowForRepin(single);
+            }
+        } else {
+            row.remove();
+        }
+    }
+
+    function removeMessageRow(messageId) {
+        const row = findMessageRow(messageId);
+        if (!row) {
+            return;
+        }
+        const next = row.nextElementSibling;
+        if (row.classList.contains('show-avatar')
+            && next?.classList.contains('message-row') && !next.classList.contains('show-avatar')) {
+            showRowSender(next);
+        }
+        row.remove();
+        if (state.appendTail) {
+            state.appendTail = { ...state.appendTail, senderId: null };
+        }
+    }
+
+    /// 讓連續訊息就地變成帶頭貼與名稱的第一則；不重建整列，裡面的媒體才不會中斷
+    function showRowSender(row) {
+        const message = state.messagesCache.get(Number(row.dataset.messageId));
+        if (!message) {
+            return;
+        }
+        row.classList.add('show-avatar');
+        row.querySelector('.message-group').prepend(buildSenderName(message));
+        row.querySelector('.bubble').classList.add('has-tail');
+    }
+
+    /// 就地改動既有列時用：跟隨中維持置底，否則讓正在讀的那一列停在原位。
+    /// 自行校正時要關掉瀏覽器的 scroll anchoring，兩者並存會校正兩次
+    function keepReadingPosition(mutate) {
+        if (state.following && !state.historicalView) {
+            mutate();
+            repinToBottomIfFollowing();
+            return;
+        }
+        const list = els.messageList;
+        list.style.overflowAnchor = 'none';
+        const listTop = list.getBoundingClientRect().top;
+        // 記下所有可見起點之後的元素：最上面那個可能正好被移除或換掉
+        const anchors = [...list.children]
+            .map(el => ({ el, rect: el.getBoundingClientRect() }))
+            .filter(a => a.rect.bottom > listTop);
+        mutate();
+        const anchor = anchors.find(a => a.el.isConnected);
+        if (anchor) {
+            list.scrollTop += anchor.el.getBoundingClientRect().top - anchor.rect.top;
+        }
+        list.style.overflowAnchor = '';
     }
 
     // === 圖片燈箱：預設縮到符合版面，點擊在「符合版面／原尺寸」間切換 ===
@@ -1949,7 +2208,11 @@
         if (group.lastMessagePreview) {
             const preview = document.createElement('div');
             preview.className = 'group-item-preview';
-            preview.textContent = group.lastMessagePreview;
+            if (group.lastMessageIsUnsent) {
+                fillUnsentPreview(preview, document.createTextNode(group.lastMessagePreview));
+            } else {
+                preview.textContent = group.lastMessagePreview;
+            }
             text.appendChild(preview);
         }
 
@@ -2154,7 +2417,11 @@
 
         const snippet = document.createElement('div');
         snippet.className = 'search-result-snippet';
-        snippet.appendChild(buildHighlightedFragment(result.snippet, query));
+        if (result.isUnsent) {
+            fillUnsentPreview(snippet, buildHighlightedFragment(result.snippet, query));
+        } else {
+            snippet.appendChild(buildHighlightedFragment(result.snippet, query));
+        }
         btn.appendChild(snippet);
 
         btn.addEventListener('click', () => jumpToSearchResult(result, query));
@@ -2192,6 +2459,7 @@
                 return;
             }
             appendMessages(page.messages, false);
+            state.changeCursor = page.changeCursor ?? state.changeCursor;
             if (page.truncated) {
                 els.messageList.insertBefore(createTruncatedNotice(), els.messageList.firstChild);
             }
@@ -2395,11 +2663,14 @@
         state.groupResolveAttempts = 0;
         state.lastAppendedDateKey = null;
         state.lastAppendedSenderId = null;
+        state.changeCursor = null;
     }
 
     /// 用一次完整的天數視窗查詢結果重繪整個清單（初次載入、以及沒有游標可用時的「載入更早」都走這裡）
     function renderWindow(page) {
+        const previousCursor = state.changeCursor;
         clearMessageList();
+        state.changeCursor = page.changeCursor ?? previousCursor;
         appendMessages(page.messages, false);
         if (page.truncated) {
             els.messageList.insertBefore(createTruncatedNotice(), els.messageList.firstChild);
@@ -2571,7 +2842,10 @@
                     }
                 }
             }
-            await pollPendingStatuses(token);
+            // 變更沒套用的這一輪還不知道哪些訊息已收回，查下載狀態會畫出紅色失敗
+            if (await pollChanges(token)) {
+                await pollPendingStatuses(token);
+            }
             await pollPendingProfiles(token);
             setConnectionOk(true);
         } catch {
@@ -2579,6 +2853,24 @@
         } finally {
             state.polling = false;
         }
+    }
+
+    // 收回與編輯的輪詢。看歷史訊息時畫面上的訊息一樣可能被收回，所以不看 historicalView
+    async function pollChanges(token) {
+        if (state.changeCursor == null) {
+            return true;
+        }
+        const changes = await fetchJson(
+            `api/groups/${encodeURIComponent(state.groupId)}/messages/changes?since=${state.changeCursor}`);
+        // 載入中的那批訊息可能是變更前讀的，還不在快取裡；這時前進游標就永遠補不到，整份留到下一輪
+        if (token !== state.requestToken || state.loadingOlder || state.loadingNewer) {
+            return false;
+        }
+        changes.removedIds.forEach(removeChangedMessage);
+        changes.messages.forEach(applyChangedMessage);
+        // 群組訊息被清空後流水號重新起算，回應值可能比原本小
+        state.changeCursor = changes.changeCursor;
+        return true;
     }
 
     async function pollPendingStatuses(token) {
@@ -2706,6 +2998,15 @@
     }
 
     function updateMemberNode(member) {
+        // 之後重畫列時名稱與頭貼取自快取物件，只改 DOM 會畫回解析前的舊值
+        for (const message of state.messagesCache.values()) {
+            if (message.userId === member.userId) {
+                message.displayName = member.displayName;
+                message.pictureUrl = member.pictureUrl;
+                message.avatarIcon = member.avatarIcon;
+            }
+        }
+
         const selector = `[data-user-id="${CSS.escape(member.userId)}"]`;
         const nodes = els.messageList.querySelectorAll(selector);
         for (const node of nodes) {
